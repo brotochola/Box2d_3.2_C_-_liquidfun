@@ -3,6 +3,10 @@
 //
 //   node wasm/tests/crowd_harness/run.mjs --build build_wasm_weed_ltofull [--build ../other/build_wasm_weed_ltofull]
 //        [--rounds 4] [--bodies 38000] [--steps 600] [--warmup 120] [--workers 4] [--seed 2654435769]
+//        [--orders 0,1] [--window 60]
+//
+// --orders (WeedJS E-322): the walkers' creation orders to run with each build (crowd.c: 0 spawn order, 1 Morton order
+// of the spawn places); each build and order is an arm, alternated round by round like the builds.
 //
 // --build is a build folder of build_for_weed.bat (or the same CMake flags): it holds box2d/src/libbox2d.a,
 // and the include folder is the box2d/include of the checkout around it. Needs emcc on PATH (emsdk_env).
@@ -18,11 +22,13 @@ import { fileURLToPath } from 'node:url';
 const here = path.dirname(fileURLToPath(import.meta.url));
 const args = process.argv.slice(2);
 const builds = [];
-const opt = { rounds: 4, bodies: 38000, steps: 600, warmup: 120, workers: 4, seed: 2654435769 };
+const opt = { rounds: 4, bodies: 38000, steps: 600, warmup: 120, workers: 4, seed: 2654435769, window: 60 };
+let orders = [0];
 for (let i = 0; i < args.length; i++) {
   const key = args[i].replace(/^--/, '');
   const value = args[++i];
   if (key === 'build') builds.push(path.resolve(value));
+  else if (key === 'orders') orders = String(value).split(',').map(Number);
   else if (key in opt) opt[key] = Number(value);
   else throw new Error(`unknown option --${key}`);
 }
@@ -48,17 +54,20 @@ function link(build, index) {
 }
 
 const programs = builds.map(link);
-const runs = builds.map(() => []);
+const arms = builds.flatMap((_, b) => orders.map((o) => ({ b, o })));
+const runs = arms.map(() => []);
 for (let round = 0; round < opt.rounds; round++) {
-  const order = builds.map((_, i) => i);
-  if (round % 2 === 1) order.reverse();
-  for (const b of order) {
+  const sequence = arms.map((_, i) => i);
+  if (round % 2 === 1) sequence.reverse();
+  for (const a of sequence) {
+    const { b, o } = arms[a];
     const line = execFileSync(process.execPath, [
       programs[b], String(opt.bodies), String(opt.steps), String(opt.warmup), String(opt.workers), String(opt.seed),
+      String(o), String(opt.window),
     ], { encoding: 'utf8' }).trim().split('\n').pop();
     const result = JSON.parse(line);
-    runs[b].push(result);
-    console.log(JSON.stringify({ build: b, round, ...result }));
+    runs[a].push(result);
+    console.log(JSON.stringify({ arm: a, build: b, round, ...result }));
   }
 }
 
@@ -67,16 +76,21 @@ const median = (xs) => {
   return s.length % 2 ? s[(s.length - 1) / 2] : (s[s.length / 2 - 1] + s[s.length / 2]) / 2;
 };
 const stageNames = Object.keys(runs[0][0].stages);
-const summary = runs.map((list, b) => ({
-  build: b,
-  folder: builds[b],
+const summary = runs.map((list, a) => ({
+  arm: a,
+  build: arms[a].b,
+  order: arms[a].o,
+  folder: builds[arms[a].b],
   medianMeanMs: Number(median(list.map((r) => r.meanMs)).toFixed(4)),
   means: list.map((r) => r.meanMs),
   stages: Object.fromEntries(stageNames.map((k) => [k, Number(median(list.map((r) => r.stages[k])).toFixed(4))])),
   poseHashes: [...new Set(list.map((r) => r.poseHash))],
+  windowMeans: (list[0].windowMeans || []).map((_, w) => Number(median(list.map((r) => r.windowMeans[w])).toFixed(4))),
+  nearPairShare: Number(median(list.map((r) => r.nearPairShare ?? 0)).toFixed(4)),
+  medianIdDistance: median(list.map((r) => r.medianIdDistance ?? 0)),
 }));
 for (const s of summary) console.log(JSON.stringify({ summary: s }));
-if (builds.length > 1) {
+if (arms.length > 1) {
   const base = summary[0].medianMeanMs;
   for (const s of summary.slice(1)) {
     const pct = ((s.medianMeanMs - base) / base) * 100;
@@ -87,6 +101,6 @@ if (builds.length > 1) {
         .filter((k) => summary[0].stages[k] >= 0.05)
         .map((k) => [k, Number((((s.stages[k] - summary[0].stages[k]) / summary[0].stages[k]) * 100).toFixed(1))]),
     );
-    console.log(JSON.stringify({ versus: 0, build: s.build, deltaPct: Number(pct.toFixed(2)), poseHashSame: same, stagePct }));
+    console.log(JSON.stringify({ versus: 0, arm: s.arm, build: s.build, order: s.order, deltaPct: Number(pct.toFixed(2)), poseHashSame: same, stagePct }));
   }
 }
