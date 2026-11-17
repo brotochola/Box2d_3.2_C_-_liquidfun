@@ -278,6 +278,7 @@ b2WorldId b2CreateWorld( const b2WorldDef* def )
 	world->locked = false;
 	world->enableWarmStarting = true;
 	world->enableContinuous = def->enableContinuous;
+	world->stepSpin = true;
 	world->simdWidth = b2GetSIMDWidth();
 	world->userTreeTask = NULL;
 	world->userData = def->userData;
@@ -917,7 +918,7 @@ void b2World_Step( b2WorldId worldId, float timeStep, int subStepCount )
 	if ( world->scheduler != NULL )
 	{
 		b2ResetScheduler( world->scheduler );
-		b2SchedulerSetStepping( world->scheduler, 1 );
+		b2SchedulerSetStepping( world->scheduler, world->stepSpin ? 1 : 0 );
 	}
 
 	uint64_t stepTicks = b2GetTicks();
@@ -2077,6 +2078,12 @@ void b2World_SetRestitutionCallback( b2WorldId worldId, b2RestitutionCallback* c
 	}
 
 	world->restitutionCallback = callback;
+}
+
+void b2World_SetStepSpin( b2WorldId worldId, bool flag )
+{
+	b2World* world = b2GetWorldFromId( worldId );
+	world->stepSpin = flag;
 }
 
 void b2World_SetWorkerCount( b2WorldId worldId, int count )

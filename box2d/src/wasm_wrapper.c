@@ -1140,6 +1140,13 @@ void world_enable_sleeping( uint32_t worldPacked, int enable )
 	b2World_EnableSleeping( unpack_world_id( worldPacked ), enable != 0 );
 }
 
+/* WeedJS E-298: the step spin on or off (the host decides from the logical CPUs and its threads). */
+EMSCRIPTEN_KEEPALIVE
+void world_set_step_spin( uint32_t worldPacked, int enable )
+{
+	b2World_SetStepSpin( unpack_world_id( worldPacked ), enable != 0 );
+}
+
 EMSCRIPTEN_KEEPALIVE
 int bind_game_buffers( int maxBodies )
 {
