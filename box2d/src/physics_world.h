@@ -222,6 +222,9 @@ typedef struct b2World
 	bool locked;
 	bool enableWarmStarting;
 	bool enableContinuous;
+	// WeedJS E-298: the built-in scheduler's workers spin through a step instead of sleeping between its phases.
+	// The host turns it off where the machine has fewer logical CPUs than its threads (spinners starve the rest).
+	bool stepSpin;
 	bool inUse;
 } b2World;
 

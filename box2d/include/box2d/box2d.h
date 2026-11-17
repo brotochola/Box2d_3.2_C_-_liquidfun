@@ -236,6 +236,10 @@ B2_API void b2World_SetWorkerCount( b2WorldId worldId, int count );
 /// Get the worker count.
 B2_API int b2World_GetWorkerCount( b2WorldId worldId );
 
+/// WeedJS E-298: whether the built-in scheduler's workers spin through a step (true, the default) or sleep between its
+/// phases. Turn it off where the machine has fewer logical CPUs than the threads that run beside the step.
+B2_API void b2World_SetStepSpin( b2WorldId worldId, bool flag );
+
 /// Dump memory stats to box2d_memory.txt
 B2_API void b2World_DumpMemoryStats( b2WorldId worldId );
 
