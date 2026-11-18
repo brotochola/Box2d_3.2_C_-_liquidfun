@@ -76,6 +76,8 @@ typedef struct BodySlot
 	uint8_t active;
 	uint8_t shapeType;
 	uint8_t bodyType;
+	/* 1 while the slot is in g_free_stack (the struct's padding byte: BodySlot stays 20 bytes). */
+	uint8_t freeListed;
 } BodySlot;
 
 typedef struct JointSlot
@@ -758,19 +760,14 @@ static void write_meta( int slot, int shapeType, float halfW, float halfH, int f
 	meta[3] = (float)flags;
 }
 
+/* WeedJS N-253: a claimed slot stays in g_free_stack if it is there; alloc_slot skips it while it is active. The scan
+   that took it out was O(free slots) per create: every destroyed body's slot until its entity got a body again, up to
+   the whole table (a million slots at the engine's ceiling). */
 static int claim_entity_slot( int entity )
 {
 	if ( entity < 0 || entity >= g_capacity || g_slots[entity].active )
 	{
 		return -1;
-	}
-	for ( int i = 0; i < g_free_top; ++i )
-	{
-		if ( g_free_stack[i] == entity )
-		{
-			g_free_stack[i] = g_free_stack[--g_free_top];
-			break;
-		}
 	}
 	if ( entity >= g_next_slot )
 	{
@@ -781,9 +778,14 @@ static int claim_entity_slot( int entity )
 
 static int alloc_slot( void )
 {
-	if ( g_free_top > 0 )
+	while ( g_free_top > 0 )
 	{
-		return g_free_stack[--g_free_top];
+		int slot = g_free_stack[--g_free_top];
+		g_slots[slot].freeListed = 0;
+		if ( !g_slots[slot].active )
+		{
+			return slot;
+		}
 	}
 	if ( g_next_slot >= g_capacity )
 	{
@@ -792,12 +794,14 @@ static int alloc_slot( void )
 	return g_next_slot++;
 }
 
+/* A slot is in the stack at most once (freeListed), so the stack never holds more than g_capacity. */
 static void free_slot( int slot )
 {
-	if ( slot < 0 || slot >= g_capacity || g_free_top >= g_capacity )
+	if ( slot < 0 || slot >= g_capacity || g_slots[slot].freeListed )
 	{
 		return;
 	}
+	g_slots[slot].freeListed = 1;
 	g_free_stack[g_free_top++] = slot;
 }
 
