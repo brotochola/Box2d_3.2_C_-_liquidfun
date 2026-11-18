@@ -23,7 +23,9 @@
    every per-slot table is malloc'd at bind_game_buffers for the scene's count, so a scene pays for its own entities. */
 #define MAX_BODIES 1048575
 #define MAX_PARTICLES 65535
-#define MAX_JOINTS 4096
+/* WeedJS N-310: the most joint handles bind_game_buffers takes. The table is malloc'd there for the scene's
+   physics.maxJoints (a handle per live joint), so joints past the old fixed 4 096 work. */
+#define MAX_JOINTS 1048575
 #define META_FLOATS 4
 #define JOINT_FLOATS 8
 #define MAX_QUERY_SLOTS 512
@@ -117,7 +119,6 @@ static float g_profile[5];
 static int32_t g_counters[7];
 /* g_capacity of each, malloc'd at bind_game_buffers (N-253). */
 static BodySlot* g_slots = NULL;
-static JointSlot g_joints[MAX_JOINTS];
 static int* g_free_stack = NULL;
 static int g_free_top = 0;
 static int g_capacity = 0;
@@ -125,7 +126,10 @@ static int g_slot_high_water = 0;
 static int g_next_slot = 0;
 static int g_joint_high_water = 0;
 static int g_next_joint = 0;
-static int g_joint_free_stack[MAX_JOINTS];
+/* g_joint_capacity of each, malloc'd at bind_game_buffers for the scene's maxJoints (N-310). */
+static JointSlot* g_joints = NULL;
+static int* g_joint_free_stack = NULL;
+static int g_joint_capacity = 0;
 static int g_joint_free_top = 0;
 static int g_query_ray_count = 0;
 static int g_mover_plane_count = 0;
@@ -818,7 +822,7 @@ static int alloc_joint_slot( void )
 	{
 		return g_joint_free_stack[--g_joint_free_top];
 	}
-	if ( g_next_joint >= MAX_JOINTS )
+	if ( g_next_joint >= g_joint_capacity )
 	{
 		return -1;
 	}
@@ -827,7 +831,7 @@ static int alloc_joint_slot( void )
 
 static void free_joint_slot( int handle )
 {
-	if ( handle < 0 || handle >= MAX_JOINTS || g_joint_free_top >= MAX_JOINTS )
+	if ( handle < 0 || handle >= g_joint_capacity || g_joint_free_top >= g_joint_capacity )
 	{
 		return;
 	}
@@ -836,7 +840,10 @@ static void free_joint_slot( int handle )
 
 static void reset_joint_table( void )
 {
-	memset( g_joints, 0, sizeof( g_joints ) );
+	if ( g_joints != NULL )
+	{
+		memset( g_joints, 0, (size_t)g_joint_capacity * sizeof( JointSlot ) );
+	}
 	g_joint_high_water = 0;
 	g_next_joint = 0;
 	g_joint_free_top = 0;
@@ -845,7 +852,7 @@ static void reset_joint_table( void )
 static void write_joint_meta( int handle, int jointType, int flags, float ax, float ay, float bx, float by, float rotC,
 							  float rotS )
 {
-	if ( g_joint_buffer == NULL || handle < 0 || handle >= MAX_JOINTS )
+	if ( g_joint_buffer == NULL || handle < 0 || handle >= g_joint_capacity )
 	{
 		return;
 	}
@@ -863,7 +870,7 @@ static void write_joint_meta( int handle, int jointType, int flags, float ax, fl
 
 static void drop_wrapper_joint( int handle )
 {
-	if ( handle < 0 || handle >= MAX_JOINTS || !g_joints[handle].active )
+	if ( handle < 0 || handle >= g_joint_capacity || !g_joints[handle].active )
 	{
 		return;
 	}
@@ -904,7 +911,7 @@ static void abandon_wrapper_joints_for_body( b2BodyId bodyId )
 
 static void export_joint_state( int handle )
 {
-	if ( handle < 0 || handle >= MAX_JOINTS || !g_joints[handle].active )
+	if ( handle < 0 || handle >= g_joint_capacity || !g_joints[handle].active )
 	{
 		write_joint_meta( handle, 0, b2_game_joint_disabled, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f );
 		return;
@@ -1151,10 +1158,11 @@ void world_set_step_spin( uint32_t worldPacked, int enable )
 	b2World_SetStepSpin( unpack_world_id( worldPacked ), enable != 0 );
 }
 
+/* maxBodies body slots (one per entity) and maxJoints joint handles (physics.maxJoints; 0: no joint can be made). */
 EMSCRIPTEN_KEEPALIVE
-int bind_game_buffers( int maxBodies )
+int bind_game_buffers( int maxBodies, int maxJoints )
 {
-	if ( maxBodies <= 0 || maxBodies > MAX_BODIES )
+	if ( maxBodies <= 0 || maxBodies > MAX_BODIES || maxJoints < 0 || maxJoints > MAX_JOINTS )
 	{
 		return 0;
 	}
@@ -1225,9 +1233,13 @@ int bind_game_buffers( int maxBodies )
 	}
 	free( g_slots );
 	free( g_free_stack );
+	free( g_joints );
+	free( g_joint_free_stack );
 
 	size_t stateFloatCount = (size_t)maxBodies * B2_STATE_EXPORT_CHANNELS;
-	size_t jointFloatCount = (size_t)MAX_JOINTS * JOINT_FLOATS;
+	/* At least one entry each, so a scene without joints gets real pointers (malloc(0) may give NULL). */
+	size_t jointSlotCount = maxJoints > 0 ? (size_t)maxJoints : 1;
+	size_t jointFloatCount = jointSlotCount * JOINT_FLOATS;
 	g_state_buffer = (float*)malloc( stateFloatCount * sizeof( float ) );
 	g_sleeping_buffer = (uint8_t*)malloc( (size_t)maxBodies * sizeof( uint8_t ) );
 	g_meta_buffer = (float*)malloc( (size_t)maxBodies * META_FLOATS * sizeof( float ) );
@@ -1246,11 +1258,13 @@ int bind_game_buffers( int maxBodies )
 	g_body_fell_asleep = (uint8_t*)malloc( (size_t)maxBodies * sizeof( uint8_t ) );
 	g_slots = (BodySlot*)malloc( (size_t)maxBodies * sizeof( BodySlot ) );
 	g_free_stack = (int*)malloc( (size_t)maxBodies * sizeof( int ) );
+	g_joints = (JointSlot*)malloc( jointSlotCount * sizeof( JointSlot ) );
+	g_joint_free_stack = (int*)malloc( jointSlotCount * sizeof( int ) );
 	if ( g_state_buffer == NULL || g_sleeping_buffer == NULL || g_meta_buffer == NULL || g_joint_buffer == NULL ||
 		 g_query_slots == NULL || g_query_hits == NULL || g_event_header == NULL || g_contact_begin == NULL ||
 		 g_contact_end == NULL || g_contact_hit == NULL || g_sensor_begin == NULL || g_sensor_end == NULL ||
 		 g_joint_events == NULL || g_mover_planes == NULL || g_body_moved == NULL || g_body_fell_asleep == NULL ||
-		 g_slots == NULL || g_free_stack == NULL )
+		 g_slots == NULL || g_free_stack == NULL || g_joints == NULL || g_joint_free_stack == NULL )
 	{
 		free( g_state_buffer );
 		free( g_sleeping_buffer );
@@ -1270,6 +1284,8 @@ int bind_game_buffers( int maxBodies )
 		free( g_body_fell_asleep );
 		free( g_slots );
 		free( g_free_stack );
+		free( g_joints );
+		free( g_joint_free_stack );
 		g_state_buffer = NULL;
 		g_sleeping_buffer = NULL;
 		g_meta_buffer = NULL;
@@ -1288,8 +1304,11 @@ int bind_game_buffers( int maxBodies )
 		g_body_fell_asleep = NULL;
 		g_slots = NULL;
 		g_free_stack = NULL;
-		/* No slot is usable until a bind succeeds (every slot check compares with g_capacity). */
+		g_joints = NULL;
+		g_joint_free_stack = NULL;
+		/* No slot or joint handle is usable until a bind succeeds (every check compares with the capacities). */
 		g_capacity = 0;
+		g_joint_capacity = 0;
 		return 0;
 	}
 
@@ -1320,6 +1339,7 @@ int bind_game_buffers( int maxBodies )
 	memset( g_slots, 0, (size_t)maxBodies * sizeof( BodySlot ) );
 
 	g_capacity = maxBodies;
+	g_joint_capacity = maxJoints;
 	g_slot_high_water = 0;
 	g_next_slot = 0;
 	g_free_top = 0;
@@ -1836,7 +1856,7 @@ void world_explode( uint32_t worldPacked, float x, float y, float radius, float 
 EMSCRIPTEN_KEEPALIVE
 void joint_configure( int handle, int userDataInt, float forceThreshold, float torqueThreshold )
 {
-	if ( handle < 0 || handle >= MAX_JOINTS || !g_joints[handle].active )
+	if ( handle < 0 || handle >= g_joint_capacity || !g_joints[handle].active )
 	{
 		return;
 	}
@@ -2472,7 +2492,7 @@ int create_weld_joint_local( uint32_t worldPacked, int slotA, int slotB, float l
 EMSCRIPTEN_KEEPALIVE
 void destroy_joint( int handle )
 {
-	if ( handle < 0 || handle >= MAX_JOINTS || !g_joints[handle].active )
+	if ( handle < 0 || handle >= g_joint_capacity || !g_joints[handle].active )
 	{
 		return;
 	}
@@ -2601,13 +2621,13 @@ int get_joint_float_stride( void )
 EMSCRIPTEN_KEEPALIVE
 int get_joint_region_bytes( void )
 {
-	return MAX_JOINTS * JOINT_FLOATS * (int)sizeof( float );
+	return g_joint_capacity * JOINT_FLOATS * (int)sizeof( float );
 }
 
 EMSCRIPTEN_KEEPALIVE
 int get_joint_capacity( void )
 {
-	return MAX_JOINTS;
+	return g_joint_capacity;
 }
 
 EMSCRIPTEN_KEEPALIVE
