@@ -18,7 +18,10 @@
 #define LF_WASM_SSE2 1
 #endif
 
-#define MAX_BODIES 65535
+/* WeedJS N-253: the most body slots bind_game_buffers takes, the engine's entity ceiling at 32-bit ids (2^20 - 1,
+   WeedJS DX-ENT1M). A slot is an entity index (the pose, sleeping, meta and moved buffers are indexed by entity), and
+   every per-slot table is malloc'd at bind_game_buffers for the scene's count, so a scene pays for its own entities. */
+#define MAX_BODIES 1048575
 #define MAX_PARTICLES 65535
 #define MAX_JOINTS 4096
 #define META_FLOATS 4
@@ -112,9 +115,10 @@ static uint8_t* g_body_fell_asleep = NULL;
 static int g_body_move_count = 0;
 static float g_profile[5];
 static int32_t g_counters[7];
-static BodySlot g_slots[MAX_BODIES];
+/* g_capacity of each, malloc'd at bind_game_buffers (N-253). */
+static BodySlot* g_slots = NULL;
 static JointSlot g_joints[MAX_JOINTS];
-static int g_free_stack[MAX_BODIES];
+static int* g_free_stack = NULL;
 static int g_free_top = 0;
 static int g_capacity = 0;
 static int g_slot_high_water = 0;
@@ -786,7 +790,7 @@ static int alloc_slot( void )
 
 static void free_slot( int slot )
 {
-	if ( slot < 0 || slot >= g_capacity || g_free_top >= MAX_BODIES )
+	if ( slot < 0 || slot >= g_capacity || g_free_top >= g_capacity )
 	{
 		return;
 	}
@@ -1219,6 +1223,8 @@ int bind_game_buffers( int maxBodies )
 	{
 		free( g_body_fell_asleep );
 	}
+	free( g_slots );
+	free( g_free_stack );
 
 	size_t stateFloatCount = (size_t)maxBodies * B2_STATE_EXPORT_CHANNELS;
 	size_t jointFloatCount = (size_t)MAX_JOINTS * JOINT_FLOATS;
@@ -1238,10 +1244,13 @@ int bind_game_buffers( int maxBodies )
 	g_mover_planes = (float*)malloc( MAX_MOVER_PLANES * MOVER_PLANE_FLOATS * sizeof( float ) );
 	g_body_moved = (int32_t*)malloc( (size_t)maxBodies * sizeof( int32_t ) );
 	g_body_fell_asleep = (uint8_t*)malloc( (size_t)maxBodies * sizeof( uint8_t ) );
+	g_slots = (BodySlot*)malloc( (size_t)maxBodies * sizeof( BodySlot ) );
+	g_free_stack = (int*)malloc( (size_t)maxBodies * sizeof( int ) );
 	if ( g_state_buffer == NULL || g_sleeping_buffer == NULL || g_meta_buffer == NULL || g_joint_buffer == NULL ||
 		 g_query_slots == NULL || g_query_hits == NULL || g_event_header == NULL || g_contact_begin == NULL ||
 		 g_contact_end == NULL || g_contact_hit == NULL || g_sensor_begin == NULL || g_sensor_end == NULL ||
-		 g_joint_events == NULL || g_mover_planes == NULL || g_body_moved == NULL || g_body_fell_asleep == NULL )
+		 g_joint_events == NULL || g_mover_planes == NULL || g_body_moved == NULL || g_body_fell_asleep == NULL ||
+		 g_slots == NULL || g_free_stack == NULL )
 	{
 		free( g_state_buffer );
 		free( g_sleeping_buffer );
@@ -1259,6 +1268,8 @@ int bind_game_buffers( int maxBodies )
 		free( g_mover_planes );
 		free( g_body_moved );
 		free( g_body_fell_asleep );
+		free( g_slots );
+		free( g_free_stack );
 		g_state_buffer = NULL;
 		g_sleeping_buffer = NULL;
 		g_meta_buffer = NULL;
@@ -1275,6 +1286,10 @@ int bind_game_buffers( int maxBodies )
 		g_mover_planes = NULL;
 		g_body_moved = NULL;
 		g_body_fell_asleep = NULL;
+		g_slots = NULL;
+		g_free_stack = NULL;
+		/* No slot is usable until a bind succeeds (every slot check compares with g_capacity). */
+		g_capacity = 0;
 		return 0;
 	}
 
@@ -1302,7 +1317,7 @@ int bind_game_buffers( int maxBodies )
 	memset( g_mover_planes, 0, MAX_MOVER_PLANES * MOVER_PLANE_FLOATS * sizeof( float ) );
 	memset( g_body_moved, 0, (size_t)maxBodies * sizeof( int32_t ) );
 	memset( g_body_fell_asleep, 0, (size_t)maxBodies * sizeof( uint8_t ) );
-	memset( g_slots, 0, sizeof( g_slots ) );
+	memset( g_slots, 0, (size_t)maxBodies * sizeof( BodySlot ) );
 
 	g_capacity = maxBodies;
 	g_slot_high_water = 0;
