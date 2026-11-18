@@ -1731,6 +1731,34 @@ void body_apply_torque( int slot, float torque, int wake )
    columns are bound for the next step, whose first substep adds them to the awake bodies in its velocity integration
    (b2WeedApplyAccelerations, in parallel). Here a sleeping body (the sleeping paint, kept by the step's export and
    body_set_awake) that has something to apply is woken first, as those calls would have woken it. */
+/* One slot of the list (the body of both loops below, inlined into each). */
+static inline __attribute__( ( always_inline ) ) void prepare_slot_acceleration( int i, float* ax, float* ay,
+																				 float* angularAccel, const uint8_t* isStatic,
+																				 const uint8_t* fixedRotation )
+{
+	if ( isStatic[i] )
+	{
+		ax[i] = 0.0f;
+		ay[i] = 0.0f;
+		angularAccel[i] = 0.0f;
+		return;
+	}
+	if ( g_slots[i].bodyType != b2_game_dynamic || g_sleeping_buffer == NULL || g_sleeping_buffer[i] == 0 )
+	{
+		return;
+	}
+	int torque = angularAccel[i] != 0.0f && !( fixedRotation != NULL && fixedRotation[i] );
+	if ( ax[i] != 0.0f || ay[i] != 0.0f || torque )
+	{
+		b2BodyId bodyId = slot_body( i );
+		if ( B2_IS_NON_NULL( bodyId ) )
+		{
+			b2Body_SetAwake( bodyId, true );
+		}
+	}
+}
+
+/* The list as 16-bit entity indices: every scene of at most 65 535 entities (a 16-bit id width). */
 EMSCRIPTEN_KEEPALIVE
 void bodies_apply_accelerations( const uint16_t* list, int count, float* ax, float* ay, float* angularAccel,
 								 const float* mass, const float* inertia, const uint8_t* isStatic,
@@ -1740,27 +1768,22 @@ void bodies_apply_accelerations( const uint16_t* list, int count, float* ax, flo
 	b2BindWeedAccelerations( &columns );
 	for ( int n = 0; n < count; ++n )
 	{
-		int i = list[n];
-		if ( isStatic[i] )
-		{
-			ax[i] = 0.0f;
-			ay[i] = 0.0f;
-			angularAccel[i] = 0.0f;
-			continue;
-		}
-		if ( g_slots[i].bodyType != b2_game_dynamic || g_sleeping_buffer == NULL || g_sleeping_buffer[i] == 0 )
-		{
-			continue;
-		}
-		int torque = angularAccel[i] != 0.0f && !( fixedRotation != NULL && fixedRotation[i] );
-		if ( ax[i] != 0.0f || ay[i] != 0.0f || torque )
-		{
-			b2BodyId bodyId = slot_body( i );
-			if ( B2_IS_NON_NULL( bodyId ) )
-			{
-				b2Body_SetAwake( bodyId, true );
-			}
-		}
+		prepare_slot_acceleration( list[n], ax, ay, angularAccel, isStatic, fixedRotation );
+	}
+}
+
+/* WeedJS N-253: the same with 32-bit entity indices, for a scene of more than 65 535 entities (its own loop, so the
+   16-bit one keeps its 2-byte list and its code). */
+EMSCRIPTEN_KEEPALIVE
+void bodies_apply_accelerations_u32( const uint32_t* list, int count, float* ax, float* ay, float* angularAccel,
+									 const float* mass, const float* inertia, const uint8_t* isStatic,
+									 const uint8_t* fixedRotation )
+{
+	b2WeedAccelColumns columns = { ax, ay, angularAccel, mass, inertia, fixedRotation, g_capacity };
+	b2BindWeedAccelerations( &columns );
+	for ( int n = 0; n < count; ++n )
+	{
+		prepare_slot_acceleration( (int)list[n], ax, ay, angularAccel, isStatic, fixedRotation );
 	}
 }
 
