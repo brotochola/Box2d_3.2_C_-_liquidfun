@@ -1041,6 +1041,13 @@ static void export_slot_state( int slot )
 	{
 		b2ExportBodySleeping( slot, 0 );
 	}
+	else if ( !b2Body_IsAwake( bodyId ) )
+	{
+		/* WeedJS N-315: a dynamic body the command left asleep (a teleport does not wake it) stays flagged asleep:
+		   b2ExportBodyState cleared the flag, and bodies_apply_accelerations wakes only a body flagged asleep, so an
+		   acceleration given the same frame was lost. */
+		b2ExportBodySleeping( slot, 1 );
+	}
 }
 
 static int create_body_internal( uint32_t worldPacked, int type, float x, float y, float angle, int shapeType, float halfW,
