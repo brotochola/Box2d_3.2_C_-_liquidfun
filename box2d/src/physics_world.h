@@ -226,6 +226,9 @@ typedef struct b2World
 	// The host turns it off where the machine has fewer logical CPUs than its threads (spinners starve the rest).
 	bool stepSpin;
 	bool inUse;
+	// WeedJS E-322: the awake bodies go back in id order at the start of every step whose index is a multiple of this
+	// (b2ReorderAwakeSet). 0, the default, never.
+	int awakeReorderInterval;
 } b2World;
 
 b2World* b2GetWorldFromId( b2WorldId id );

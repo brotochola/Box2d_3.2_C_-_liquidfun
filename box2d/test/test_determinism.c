@@ -264,11 +264,15 @@ static int SIMDWidthTest( void )
 }
 
 // WeedJS E-322: the falling hinges (joints, then sleep) with the awake bodies reordered every reorderInterval steps.
-static int SingleReorderedFallingHingeTest( int workerCount, int reorderInterval )
+static int SingleReorderedFallingHingeTest( int workerCount, int reorderInterval, bool explicitCall )
 {
 	b2WorldDef worldDef = b2DefaultWorldDef();
 	worldDef.workerCount = workerCount;
 	b2WorldId worldId = b2CreateWorld( &worldDef );
+	if ( explicitCall == false )
+	{
+		b2World_SetAwakeReorderInterval( worldId, reorderInterval );
+	}
 
 	FallingHingeData data = CreateFallingHinges( worldId );
 
@@ -277,7 +281,7 @@ static int SingleReorderedFallingHingeTest( int workerCount, int reorderInterval
 	int step = 0;
 	while ( done == false )
 	{
-		if ( step % reorderInterval == 0 )
+		if ( explicitCall && step % reorderInterval == 0 )
 		{
 			b2World_ReorderAwakeBodies( worldId );
 		}
@@ -290,8 +294,8 @@ static int SingleReorderedFallingHingeTest( int workerCount, int reorderInterval
 
 	if ( data.sleepStep != EXPECTED_SLEEP_STEP || data.hash != EXPECTED_HASH )
 	{
-		printf( "  reorder=%d workers=%d sleepStep=%d hash=0x%08X\n", reorderInterval, workerCount, data.sleepStep,
-				data.hash );
+		printf( "  reorder=%d explicit=%d workers=%d sleepStep=%d hash=0x%08X\n", reorderInterval, explicitCall ? 1 : 0,
+				workerCount, data.sleepStep, data.hash );
 	}
 
 	ENSURE( data.sleepStep == EXPECTED_SLEEP_STEP );
@@ -430,26 +434,29 @@ static int StepTwins( b2WorldId plainId, b2WorldId reorderedId, int step, int re
 }
 
 // Reordering the awake bodies changes no result: the falling hinges reach the expected hash and sleep step with any
-// reorder interval; a pile of boxes and circles on a conveyor (restitution, rolling resistance, hit events) and heaps
-// that fall asleep and are woken again move bit for bit like their twins without the reorder.
+// reorder interval; a pile of boxes and circles on a conveyor (restitution, rolling resistance, hit events), reordered
+// by the world setting, and heaps that fall asleep and are woken again, reordered by explicit calls, move bit for bit
+// like their twins without the reorder.
 static int AwakeReorderTest( void )
 {
 	int intervals[] = { 1, 7, 60 };
 	for ( int i = 0; i < 3; ++i )
 	{
-		ENSURE( SingleReorderedFallingHingeTest( 0, intervals[i] ) == 0 );
-		ENSURE( SingleReorderedFallingHingeTest( 4, intervals[i] ) == 0 );
+		ENSURE( SingleReorderedFallingHingeTest( 0, intervals[i], false ) == 0 );
+		ENSURE( SingleReorderedFallingHingeTest( 4, intervals[i], false ) == 0 );
+		ENSURE( SingleReorderedFallingHingeTest( 4, intervals[i], true ) == 0 );
 	}
 
 	for ( int workerCount = 0; workerCount <= 4; workerCount += 4 )
 	{
 		b2WorldId plainId = CreateBouncePile( workerCount, false );
 		b2WorldId reorderedId = CreateBouncePile( workerCount, false );
+		b2World_SetAwakeReorderInterval( reorderedId, 3 );
 
 		int moveCount = 0;
 		for ( int i = 0; i < 300; ++i )
 		{
-			ENSURE( StepTwins( plainId, reorderedId, i, 3, &moveCount ) == 0 );
+			ENSURE( StepTwins( plainId, reorderedId, i, 0, &moveCount ) == 0 );
 		}
 
 		b2DestroyWorld( plainId );

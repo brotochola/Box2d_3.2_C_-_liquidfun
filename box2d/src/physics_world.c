@@ -279,6 +279,7 @@ b2WorldId b2CreateWorld( const b2WorldDef* def )
 	world->enableWarmStarting = true;
 	world->enableContinuous = def->enableContinuous;
 	world->stepSpin = true;
+	world->awakeReorderInterval = 0;
 	world->simdWidth = b2GetSIMDWidth();
 	world->userTreeTask = NULL;
 	world->userData = def->userData;
@@ -937,6 +938,14 @@ void b2World_Step( b2WorldId worldId, float timeStep, int subStepCount )
 
 		int totalContactCount = b2GetIdCount( &world->contactIdPool );
 		c->contactCount = b2MaxInt( c->contactCount, totalContactCount );
+	}
+
+	// WeedJS E-322: the awake bodies in id order every awakeReorderInterval steps, before any task starts (the
+	// broad-phase update below starts the tree rebuild). It changes no result (b2ReorderAwakeSet).
+	if ( world->awakeReorderInterval > 0 && timeStep > 0.0f &&
+		 world->stepIndex % (uint64_t)world->awakeReorderInterval == 0 )
+	{
+		b2ReorderAwakeSet( world );
 	}
 
 	// Update collision pairs and create contacts
@@ -2096,6 +2105,12 @@ void b2World_ReorderAwakeBodies( b2WorldId worldId )
 	}
 
 	b2ReorderAwakeSet( world );
+}
+
+void b2World_SetAwakeReorderInterval( b2WorldId worldId, int stepCount )
+{
+	b2World* world = b2GetWorldFromId( worldId );
+	world->awakeReorderInterval = b2MaxInt( 0, stepCount );
 }
 
 void b2World_SetWorkerCount( b2WorldId worldId, int count )

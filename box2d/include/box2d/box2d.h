@@ -246,6 +246,10 @@ B2_API void b2World_SetStepSpin( b2WorldId worldId, bool flag );
 /// body move events.
 B2_API void b2World_ReorderAwakeBodies( b2WorldId worldId );
 
+/// WeedJS E-322: reorder the awake bodies (b2World_ReorderAwakeBodies) at the start of every step whose index is a
+/// multiple of stepCount. 0, the default, never.
+B2_API void b2World_SetAwakeReorderInterval( b2WorldId worldId, int stepCount );
+
 /// Dump memory stats to box2d_memory.txt
 B2_API void b2World_DumpMemoryStats( b2WorldId worldId );
 
