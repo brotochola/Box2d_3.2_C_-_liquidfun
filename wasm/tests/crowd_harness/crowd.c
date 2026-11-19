@@ -70,7 +70,9 @@
 #include "box2d/math_functions.h"
 
 #include <emscripten.h>
+#include <malloc.h>
 #include <math.h>
+#include <unistd.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -757,6 +759,11 @@ int main( int argc, char** argv )
 		print_crowd( crowds + 1, &spawn, stepCount, warmup, window );
 		printf( "}" );
 	}
+	// WeedJS N-313: the heap's break (what WeedJS reads as Box2D's memory), and malloc's bytes in use and its footprint, at
+	// the end of the run.
+	struct mallinfo mi = mallinfo();
+	printf( ",\"heapTopBytes\":%lu,\"mallocInUseBytes\":%d,\"mallocFootprintBytes\":%d,\"mallocMaxFootprintBytes\":%d",
+			(unsigned long)(uintptr_t)sbrk( 0 ), mi.uordblks, mi.arena, mi.usmblks );
 	printf( "}\n" );
 
 	for ( int k = 0; k < crowdCount; ++k )
