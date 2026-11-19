@@ -940,13 +940,20 @@ void b2World_Step( b2WorldId worldId, float timeStep, int subStepCount )
 		c->contactCount = b2MaxInt( c->contactCount, totalContactCount );
 	}
 
-	// WeedJS E-322: the awake bodies in id order every awakeReorderInterval steps, before any task starts (the
-	// broad-phase update below starts the tree rebuild). It changes no result (b2ReorderAwakeSet).
+	// WeedJS E-322: the awake bodies in id order every awakeReorderInterval steps, before any other task starts (the
+	// broad-phase update below starts the tree rebuild). It changes no result (b2ReorderAwakeSet). Its passes run on
+	// the step's workers and have all finished when it returns, so the step's own tasks take the task slots from the
+	// first one again, as at the start of the step.
 	if ( world->awakeReorderInterval > 0 && timeStep > 0.0f &&
 		 world->stepIndex % (uint64_t)world->awakeReorderInterval == 0 )
 	{
 		uint64_t reorderTicks = b2GetTicks();
 		b2ReorderAwakeSet( world );
+		world->taskCount = 0;
+		if ( world->scheduler != NULL )
+		{
+			b2ResetScheduler( world->scheduler );
+		}
 		world->profile.reorder = b2GetMilliseconds( reorderTicks );
 	}
 
@@ -2106,7 +2113,22 @@ void b2World_ReorderAwakeBodies( b2WorldId worldId )
 		return;
 	}
 
+	// The reorder's passes run on the world's workers (b2ParallelFor), so set up the task slots as a step does; the
+	// built-in scheduler's workers spin through it like through a step's phases.
+	world->taskCount = 0;
+	if ( world->scheduler != NULL )
+	{
+		b2ResetScheduler( world->scheduler );
+		b2SchedulerSetStepping( world->scheduler, world->stepSpin ? 1 : 0 );
+	}
+
 	b2ReorderAwakeSet( world );
+
+	world->taskCount = 0;
+	if ( world->scheduler != NULL )
+	{
+		b2SchedulerSetStepping( world->scheduler, 0 );
+	}
 }
 
 void b2World_SetAwakeReorderInterval( b2WorldId worldId, int stepCount )
