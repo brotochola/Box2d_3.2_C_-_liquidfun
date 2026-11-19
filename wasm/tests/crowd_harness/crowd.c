@@ -32,7 +32,9 @@
 // p99 and longest step (p99Ms, maxMs), and the same with the reorder called from outside added to the step it preceded
 // (p99WithReorderMs, maxWithReorderMs). The reorder's own time per occurrence is reorderMeanMs (every reorder of the run)
 // and reorderMaxMs (the measured ones): with N < 0 it is read from b2Profile.reorder, inside the step, where the step's
-// workers are already spinning, as in WeedJS.
+// workers are already spinning, as in WeedJS. A world that spreads one reorder over a few steps reports each of those
+// steps as a reorder there, so reorderPerCycleMs gives the whole reorder: the measured reorder time over the measured
+// steps whose index is a multiple of N.
 //
 // perStep 1: every measured step prints a line to stderr as it runs (its time in each world, and the reorder's when one
 // ran), so a long run can be watched.
@@ -136,6 +138,9 @@ typedef struct Crowd
 	double reorderSum;
 	double measuredReorderSum;
 	double measuredReorderMax;
+	// Every measured reorder's time (from outside or inside the step), and the measured steps that start a reorder.
+	double measuredReorderAll;
+	int measuredCycles;
 	int reorderCount;
 	// The last step's time and its reorder's (0 without one), for the per-step lines.
 	double lastMs;
@@ -254,6 +259,8 @@ static void step_crowd( Crowd* crowd, int step, int warmup, float dt )
 		crowd->times[step - warmup] = t1 - t0;
 		crowd->costs[step - warmup] = t1 - t0 + outsideReorderMs;
 		crowd->measuredReorderSum += outsideReorderMs;
+		crowd->measuredReorderAll += reordered ? reorderMs : 0.0;
+		crowd->measuredCycles += crowd->reorder != 0 && step % abs( crowd->reorder ) == 0 ? 1 : 0;
 		if ( reordered && reorderMs > crowd->measuredReorderMax )
 		{
 			crowd->measuredReorderMax = reorderMs;
@@ -340,10 +347,10 @@ static void print_crowd( Crowd* crowd, const Spawn* spawn, int stepCount, int wa
 	printf( "],\"order\":%d,\"window\":%d,\"walkerPairs\":%d,\"nearPairShare\":%.4f,\"medianIdDistance\":%d,", spawn->order,
 			window, pairCount, pairCount > 0 ? (double)nearPairs / pairCount : 0.0, medianDistance );
 	printf( "\"churn\":%d,\"reorder\":%d,\"reorderCount\":%d,\"reorderMeanMs\":%.4f,\"reorderMaxMs\":%.4f,"
-			"\"meanWithReorderMs\":%.4f,\"p99WithReorderMs\":%.4f,\"maxWithReorderMs\":%.4f,",
+			"\"reorderPerCycleMs\":%.4f,\"meanWithReorderMs\":%.4f,\"p99WithReorderMs\":%.4f,\"maxWithReorderMs\":%.4f,",
 			spawn->churn, crowd->reorder, crowd->reorderCount, crowd->reorderCount > 0 ? crowd->reorderSum / crowd->reorderCount : 0.0,
-			crowd->measuredReorderMax, ( sum + crowd->measuredReorderSum ) / measured, crowd->costs[p99Index],
-			crowd->costs[measured - 1] );
+			crowd->measuredReorderMax, crowd->measuredCycles > 0 ? crowd->measuredReorderAll / crowd->measuredCycles : 0.0,
+			( sum + crowd->measuredReorderSum ) / measured, crowd->costs[p99Index], crowd->costs[measured - 1] );
 
 	b2Counters c = b2World_GetCounters( crowd->world );
 	printf( "\"bodies\":%d,\"buildings\":%d,\"steps\":%d,\"warmup\":%d,\"workers\":%d,"
