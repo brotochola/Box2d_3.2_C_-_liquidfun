@@ -1909,7 +1909,9 @@ void b2DynamicTree_MarkProxyMovedSerial( b2DynamicTree* tree, int proxyId )
 	}
 }
 
-// Update a proxy AABB and flag the ancestors as moved. Thread-safe using atomics.
+// Update a proxy AABB and flag it as moved. Thread-safe using atomics. In a DFS-ordered tree only the leaf and the root
+// are flagged here: b2DynamicTree_Refit flags each ancestor from its children as it unions them (WeedJS E-324), so the
+// finalize does not walk up the tree with an atomic OR per ancestor. An unordered tree (unit tests) flags them all.
 void b2DynamicTree_MarkProxyMoved( b2DynamicTree* tree, int proxyId, b2AABB aabb )
 {
 	B2_VALIDATE( 0 <= proxyId && proxyId < tree->proxyCapacity );
@@ -1927,6 +1929,18 @@ void b2DynamicTree_MarkProxyMoved( b2DynamicTree* tree, int proxyId, b2AABB aabb
 	// This is not raced since it is the leaf.
 	node->aabb = aabb;
 	node->flagIndex |= B2_MOVED_NODE;
+
+	if ( tree->dfsOrdered )
+	{
+		// The root tells the refit and the next step's pair update that the tree moved. Read first: after the first
+		// moved leaf this is a load from a shared line.
+		b2TreeNode* root = nodes + B2_ROOT_NODE;
+		if ( ( b2AtomicLoadU32Raw( &root->flagIndex ) & B2_MOVED_NODE ) == 0 )
+		{
+			b2AtomicFetchOrU32( &root->flagIndex, B2_MOVED_NODE );
+		}
+		return;
+	}
 
 	index = parents[index];
 	while ( index != B2_NULL_INDEX )
@@ -2120,11 +2134,26 @@ void b2DynamicTree_Refit( b2DynamicTree* tree )
 		uint32_t flags1 = node[0].flagIndex;
 		uint32_t flags2 = node[1].flagIndex;
 
+		// An internal node moved when either child did (E-324: the finalize flags the leaves only). Its children pair
+		// comes after it in DFS order, so this loop has flagged them already. A leaf reads its own pair, a valid
+		// dummy, and keeps its flag.
+		bool internal1 = ( flags1 & B2_LEAF_NODE ) == 0;
+		bool internal2 = ( flags2 & B2_LEAF_NODE ) == 0;
+		const b2TreeNode* below1 = nodes + ( internal1 ? (int)( flags1 & B2_NODE_INDEX_MASK ) : pair );
+		const b2TreeNode* below2 = nodes + ( internal2 ? (int)( flags2 & B2_NODE_INDEX_MASK ) : pair );
+		uint32_t moved1 = ( below1[0].flagIndex | below1[1].flagIndex ) & B2_MOVED_NODE;
+		uint32_t moved2 = ( below2[0].flagIndex | below2[1].flagIndex ) & B2_MOVED_NODE;
+		flags1 |= internal1 ? moved1 : 0;
+		flags2 |= internal2 ? moved2 : 0;
+
 		// Did either move?
 		if ( ( ( flags1 | flags2 ) & B2_MOVED_NODE ) == 0 )
 		{
 			continue;
 		}
+
+		node[0].flagIndex = flags1;
+		node[1].flagIndex = flags2;
 
 		// Is the node internal and moved?
 		bool refit1 = ( flags1 & ( B2_LEAF_NODE | B2_MOVED_NODE ) ) == B2_MOVED_NODE;
