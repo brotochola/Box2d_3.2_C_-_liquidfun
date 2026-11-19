@@ -676,3 +676,222 @@ void b2TransferJoint( b2World* world, b2SolverSet* targetSet, b2SolverSet* sourc
 		}
 	}
 }
+
+// WeedJS E-322: the awake set in body id order, and the contacts in body order.
+//
+// A body falls asleep by swap removal and wakes at the end of the awake set, and a contact joins its graph color when
+// it starts touching (in contact id order) and leaves it by swap removal. So after a while the awake set's order has
+// nothing to do with the body ids, and the colors' contacts nothing to do with either. The finalize reads each awake
+// body's b2Body, shapes, fat AABBs and island, all indexed by id, and the collide and the solver read body sims and
+// states through the contacts, so all of them read memory at random places. This puts the awake body sims and states
+// back in body id order, then sorts the awake set's non-touching contacts and every graph color's contacts (the
+// overflow color excepted) by the lower awake index of their two bodies. Where bodies were created in spatial order,
+// id order is spatial order too.
+//
+// A space-filling curve over the body centers (Morton, Hilbert) or the dynamic tree's leaf order was tried as the key
+// (WeedJS crowd harness, 38 000 walkers): it made the collide faster still but the finalize slower, since the id
+// indexed reads went random, and id order beat it with the awake set shuffled and without.
+//
+// It changes no result. No dynamic body appears twice in a graph color, so each contact of a color is solved from
+// its own bodies alone (the wide solver's lanes are independent) and the order of a color's contacts does not matter;
+// the overflow color, solved serially, keeps its order. Contacts are created from sorted shape pairs and their state
+// changes are processed in contact id order, so contact ids, graph colors and islands do not depend on body order.
+// Joints read their bodies' awake indices again in every step's prepare. What changes is the index bookkeeping
+// (body and contact local indices, which b2HashWorldState mixes in) and the order of the body move events, which is
+// the awake set's order. Both stay deterministic.
+
+// Stable LSD radix sort of items by their upper 32 bits (the key, at most maxKey); the lower 32 bits carry a payload.
+// Returns the buffer that holds the sorted items (items or scratch).
+static uint64_t* b2RadixSortByKey( uint64_t* items, uint64_t* scratch, int count, uint32_t maxKey )
+{
+	int offsets[256];
+	for ( int bit = 0; bit < 32 && ( maxKey >> bit ) != 0; bit += 8 )
+	{
+		int shift = 32 + bit;
+		memset( offsets, 0, sizeof( offsets ) );
+		for ( int i = 0; i < count; ++i )
+		{
+			offsets[( items[i] >> shift ) & 0xFF] += 1;
+		}
+
+		int sum = 0;
+		for ( int b = 0; b < 256; ++b )
+		{
+			int n = offsets[b];
+			offsets[b] = sum;
+			sum += n;
+		}
+
+		for ( int i = 0; i < count; ++i )
+		{
+			uint64_t item = items[i];
+			scratch[offsets[( item >> shift ) & 0xFF]++] = item;
+		}
+
+		uint64_t* swap = items;
+		items = scratch;
+		scratch = swap;
+	}
+
+	return items;
+}
+
+// Sort a contact sim array by the lower awake body index of each contact (the remapped one) and fix the contacts'
+// local indices. The sort is stable, so contacts with the same key keep their order.
+static void b2SortContactSimsByBody( b2World* world, b2ContactSim* contactSims, int count, int awakeBodyCount,
+									 uint64_t* items, uint64_t* itemScratch, b2ContactSim* simScratch )
+{
+	if ( count < 2 )
+	{
+		return;
+	}
+
+	uint32_t maxKey = 0;
+	uint32_t previousKey = 0;
+	bool sorted = true;
+	for ( int i = 0; i < count; ++i )
+	{
+		// A negative encoded index (static or not awake) reads as a large unsigned value, so the minimum is the
+		// awake index when there is one. A contact without an awake body sorts last.
+		uint32_t a = (uint32_t)contactSims[i].encodedBodySimA;
+		uint32_t b = (uint32_t)contactSims[i].encodedBodySimB;
+		uint32_t key = a < b ? a : b;
+		key = key < (uint32_t)awakeBodyCount ? key : (uint32_t)awakeBodyCount;
+		sorted = sorted && key >= previousKey;
+		previousKey = key;
+		maxKey = key > maxKey ? key : maxKey;
+		items[i] = ( (uint64_t)key << 32 ) | (uint32_t)i;
+	}
+
+	if ( sorted )
+	{
+		return;
+	}
+
+	uint64_t* order = b2RadixSortByKey( items, itemScratch, count, maxKey );
+	for ( int i = 0; i < count; ++i )
+	{
+		simScratch[i] = contactSims[(uint32_t)order[i]];
+	}
+	memcpy( contactSims, simScratch, count * sizeof( b2ContactSim ) );
+
+	b2Contact* contacts = world->contacts.data;
+	for ( int i = 0; i < count; ++i )
+	{
+		if ( (int)(uint32_t)order[i] != i )
+		{
+			contacts[contactSims[i].contactId].localIndex = i;
+		}
+	}
+}
+
+static void b2RemapEncodedBodySims( b2ContactSim* contactSims, int count, const int* newIndices )
+{
+	for ( int i = 0; i < count; ++i )
+	{
+		b2ContactSim* contactSim = contactSims + i;
+		if ( contactSim->encodedBodySimA >= 0 )
+		{
+			contactSim->encodedBodySimA = newIndices[contactSim->encodedBodySimA];
+		}
+		if ( contactSim->encodedBodySimB >= 0 )
+		{
+			contactSim->encodedBodySimB = newIndices[contactSim->encodedBodySimB];
+		}
+	}
+}
+
+void b2ReorderAwakeSet( b2World* world )
+{
+	b2SolverSet* awakeSet = b2Array_Get( world->solverSets, b2_awakeSet );
+	int bodyCount = awakeSet->bodySims.count;
+	if ( bodyCount < 2 )
+	{
+		return;
+	}
+
+	b2GraphColor* colors = world->constraintGraph.colors;
+	int maxContactCount = awakeSet->contactSims.count;
+	for ( int c = 0; c < B2_OVERFLOW_INDEX; ++c )
+	{
+		maxContactCount = b2MaxInt( maxContactCount, colors[c].contactSims.count );
+	}
+
+	b2Stack* stack = &world->stack;
+	int itemCount = b2MaxInt( bodyCount, maxContactCount );
+	int scratchBytes = b2MaxInt( bodyCount * (int)sizeof( b2BodySim ), maxContactCount * (int)sizeof( b2ContactSim ) );
+	int* newIndices = b2StackAlloc( stack, bodyCount * (int)sizeof( int ), "reorder indices" );
+	uint64_t* items = b2StackAlloc( stack, itemCount * (int)sizeof( uint64_t ), "reorder items" );
+	uint64_t* itemScratch = b2StackAlloc( stack, itemCount * (int)sizeof( uint64_t ), "reorder item scratch" );
+	void* scratch = b2StackAlloc( stack, scratchBytes, "reorder scratch" );
+
+	b2BodySim* sims = awakeSet->bodySims.data;
+	b2BodyState* states = awakeSet->bodyStates.data;
+	B2_ASSERT( awakeSet->bodyStates.count == bodyCount );
+
+	// The new order, by body id: order[newIndex] holds the old index in its lower 32 bits. Ids are unique, so the order
+	// is the identity exactly when the ids already increase.
+	uint32_t maxId = 0;
+	bool inOrder = true;
+	for ( int i = 0; i < bodyCount; ++i )
+	{
+		uint32_t id = (uint32_t)sims[i].bodyId;
+		inOrder = inOrder && ( i == 0 || id > maxId );
+		maxId = id > maxId ? id : maxId;
+		items[i] = ( (uint64_t)id << 32 ) | (uint32_t)i;
+	}
+
+	// Permute the body sims and states, and give each body its new local index.
+	if ( inOrder == false )
+	{
+		uint64_t* order = b2RadixSortByKey( items, itemScratch, bodyCount, maxId );
+
+		b2BodySim* simScratch = scratch;
+		for ( int i = 0; i < bodyCount; ++i )
+		{
+			simScratch[i] = sims[(uint32_t)order[i]];
+		}
+		memcpy( sims, simScratch, bodyCount * sizeof( b2BodySim ) );
+
+		b2BodyState* stateScratch = scratch;
+		for ( int i = 0; i < bodyCount; ++i )
+		{
+			stateScratch[i] = states[(uint32_t)order[i]];
+		}
+		memcpy( states, stateScratch, bodyCount * sizeof( b2BodyState ) );
+
+		b2Body* bodies = world->bodies.data;
+		for ( int i = 0; i < bodyCount; ++i )
+		{
+			newIndices[(uint32_t)order[i]] = i;
+			bodies[sims[i].bodyId].localIndex = i;
+		}
+
+		// Every contact sim that holds an awake body index: the awake set's non-touching contacts and every graph
+		// color, the overflow included. Sleeping and disabled sets hold none.
+		b2RemapEncodedBodySims( awakeSet->contactSims.data, awakeSet->contactSims.count, newIndices );
+		for ( int c = 0; c < B2_GRAPH_COLOR_COUNT; ++c )
+		{
+			b2RemapEncodedBodySims( colors[c].contactSims.data, colors[c].contactSims.count, newIndices );
+		}
+	}
+
+	// Contacts in body order, for the collide and the solver. The overflow color is solved serially, so it keeps its
+	// order.
+	b2ContactSim* contactScratch = scratch;
+	b2SortContactSimsByBody( world, awakeSet->contactSims.data, awakeSet->contactSims.count, bodyCount, items, itemScratch,
+							 contactScratch );
+	for ( int c = 0; c < B2_OVERFLOW_INDEX; ++c )
+	{
+		b2SortContactSimsByBody( world, colors[c].contactSims.data, colors[c].contactSims.count, bodyCount, items,
+								 itemScratch, contactScratch );
+	}
+
+	b2StackFree( stack, scratch );
+	b2StackFree( stack, itemScratch );
+	b2StackFree( stack, items );
+	b2StackFree( stack, newIndices );
+
+	b2ValidateSolverSets( world );
+	b2ValidateContacts( world );
+}

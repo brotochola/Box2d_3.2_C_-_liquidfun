@@ -77,4 +77,8 @@ b2Body* b2RemoveBodySim( b2World* world, b2SolverSet* set, int localIndex );
 void b2TransferBody( b2World* world, b2SolverSet* targetSet, b2SolverSet* sourceSet, b2Body* body );
 void b2TransferJoint( b2World* world, b2SolverSet* targetSet, b2SolverSet* sourceSet, b2Joint* joint );
 
+// WeedJS E-322: put the awake set's bodies in body id order and each graph color's contacts in body order. Call it
+// only while no task runs: between steps, or at the start of a step before the broad-phase update.
+void b2ReorderAwakeSet( b2World* world );
+
 b2DeclareArray( b2SolverSet );

@@ -240,6 +240,12 @@ B2_API int b2World_GetWorkerCount( b2WorldId worldId );
 /// phases. Turn it off where the machine has fewer logical CPUs than the threads that run beside the step.
 B2_API void b2World_SetStepSpin( b2WorldId worldId, bool flag );
 
+/// WeedJS E-322: put the awake bodies back in body id order and each constraint graph color's contacts in body order,
+/// which sleeping, waking and contacts starting to touch scramble, so the finalize, the collide and the solver read
+/// memory in order. Results stay bit for bit the same; body and contact indices change, and with them the order of the
+/// body move events.
+B2_API void b2World_ReorderAwakeBodies( b2WorldId worldId );
+
 /// Dump memory stats to box2d_memory.txt
 B2_API void b2World_DumpMemoryStats( b2WorldId worldId );
 

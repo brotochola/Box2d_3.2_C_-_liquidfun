@@ -2086,6 +2086,18 @@ void b2World_SetStepSpin( b2WorldId worldId, bool flag )
 	world->stepSpin = flag;
 }
 
+void b2World_ReorderAwakeBodies( b2WorldId worldId )
+{
+	b2World* world = b2GetWorldFromId( worldId );
+	B2_ASSERT( world->locked == false );
+	if ( world->locked )
+	{
+		return;
+	}
+
+	b2ReorderAwakeSet( world );
+}
+
 void b2World_SetWorkerCount( b2WorldId worldId, int count )
 {
 	b2World* world = b2GetUnlockedWorldFromId( worldId );
