@@ -18,7 +18,7 @@ function createPhysicsApi(Module) {
     "number",
     "number",
   ]);
-  const bindGameBuffers = wrap("bind_game_buffers", "number", ["number"]);
+  const bindGameBuffers = wrap("bind_game_buffers", "number", ["number", "number"]);
   const createBodyBox = wrap("create_body_box", "number", [
     "number",
     "number",
@@ -734,14 +734,15 @@ function createPhysicsApi(Module) {
       worldEnableSleeping(this.worldId, enable ? 1 : 0);
     }
 
-    bindBuffers(maxBodies) {
+    /** maxJoints: the joint handles the table holds (wasm_wrapper.c sizes it here; the lab keeps the old 4 096). */
+    bindBuffers(maxBodies, maxJoints = 4096) {
       const maxSlots = getMaxBodySlots();
       if (maxBodies <= 0 || maxBodies > maxSlots) {
         throw new Error(
           `bindBuffers failed: maxBodies ${maxBodies} out of range (1..${maxSlots})`,
         );
       }
-      this._buffersBound = bindGameBuffers(maxBodies) === 1;
+      this._buffersBound = bindGameBuffers(maxBodies, maxJoints) === 1;
       if (!this._buffersBound) {
         throw new Error(
           `bindBuffers failed: WASM malloc for ${maxBodies} bodies (rebuild box2d_wasm after source changes)`,
