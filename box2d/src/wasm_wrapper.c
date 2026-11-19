@@ -2547,6 +2547,23 @@ int get_joint_count( void )
 	return g_joint_high_water;
 }
 
+/* WeedJS E-325: the crowd harness (wasm/tests/crowd_harness, weed mode) defines WEED_STEP_TIMERS and includes this
+   file, to time step_world's serial passes around b2World_Step apart: [0] the sleep paint, [1] the moved-body export
+   (milliseconds, summed over the steps). A build without it reads no clock for them. */
+#if defined( WEED_STEP_TIMERS )
+static double g_weed_step_ms[2];
+#define WEED_STEP_TIMED( k, call )                                                                                     \
+	do                                                                                                                 \
+	{                                                                                                                  \
+		double weedT0 = emscripten_get_now();                                                                          \
+		call;                                                                                                          \
+		g_weed_step_ms[k] += emscripten_get_now() - weedT0;                                                            \
+	}                                                                                                                  \
+	while ( 0 )
+#else
+#define WEED_STEP_TIMED( k, call ) call
+#endif
+
 EMSCRIPTEN_KEEPALIVE
 void step_world( uint32_t worldPacked, float timeStep, int subStepCount )
 {
@@ -2556,7 +2573,7 @@ void step_world( uint32_t worldPacked, float timeStep, int subStepCount )
 	// so RigidBody.sleeping matches b2World_EnableSleeping(false).
 	if ( b2World_IsSleepingEnabled( worldId ) )
 	{
-		mark_active_dynamics_sleeping();
+		WEED_STEP_TIMED( 0, mark_active_dynamics_sleeping() );
 	}
 	b2World_Step( worldId, timeStep, subStepCount );
 	// E-288: a step whose solver did not run (nothing awake) leaves no binding for the next one.
@@ -2572,7 +2589,7 @@ void step_world( uint32_t worldPacked, float timeStep, int subStepCount )
 	export_contact_events( worldId );
 	export_sensor_events( worldId );
 	export_joint_events( worldId );
-	export_body_move_events( worldId );
+	WEED_STEP_TIMED( 1, export_body_move_events( worldId ) );
 	export_profile_and_counters( worldId );
 	export_all_joints();
 }

@@ -49,7 +49,22 @@
 // order keeps drifting from the id order through the run. It changes the run (a woken walker restarts from rest), the
 // same way in both worlds of a pair.
 //
-// Args (all optional): bodies steps warmup workers seed order window reorder pairReorder churn perStep
+// Weed mode (WeedJS E-325; run.mjs --weed 1 compiles this file with CROWD_WEED, the WeedJS glue wasm_wrapper.c included
+// with WEED_STEP_TIMERS, and LiquidFun's lf_particle_system.c): the crowd is made and stepped through the glue, as the
+// WeedJS physics worker does: create_world, bind_game_buffers, each body at an entity slot (buildings and walkers in 40
+// runs of slots with gaps, a third of the table empty, as an entity pool holds them), velocities with
+// body_set_linear_velocity, churn with body_set_awake, and step_world, whose sleep paint, moved-body export and other
+// exports run around b2World_Step. The step time is then step_world's; the output adds b2World_Step's own time (b2Profile
+// step), the glue's time around it (the difference), the paint's and the export's own times (paintMs, exportMs), the
+// moved bodies a step, the bodies that fell asleep, and weedHash: every step's moved list in order with its fell-asleep
+// flags, the sleeping flags and the eight state channels of every slot, chained. Two builds that claim the same exports
+// must print the same weedHash. A single world only (the glue's tables are global): no pair.
+// idle P (weed mode): P of every 100 walkers stand still in turns of 240 steps (their velocity set to zero once, then
+// left alone), so islands fall asleep in the step and wake again (the fell-asleep path).
+// fast K (weed mode): K walkers move at 3000 px/s (continuous collision) and spin, every second one a bullet, and every
+// 60 steps they are put back at their spawn place with body_set_transform (a teleport through a command).
+//
+// Args (all optional): bodies steps warmup workers seed order window reorder pairReorder churn perStep idle fast
 #include <stdbool.h>
 #include "box2d/box2d.h"
 #include "box2d/math_functions.h"
@@ -60,6 +75,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if defined( CROWD_WEED )
+#define WEED_STEP_TIMERS 1
+#include "wasm_wrapper.c"
+#endif
 
 static uint32_t g_rng;
 
@@ -147,6 +167,18 @@ typedef struct Crowd
 	double lastReorderMs;
 #define B2_HARNESS_DECLARE( name ) double stage_##name;
 	B2_HARNESS_STAGES( B2_HARNESS_DECLARE )
+#if defined( CROWD_WEED )
+	// Weed mode: the glue's world, each walker's slot, the measured steps' sums (b2World_Step's own time, the paint, the
+	// export, the moved bodies), the bodies that fell asleep over the run, and the chained hash of every step's exports.
+	uint32_t worldPacked;
+	int* slots;
+	double b2StepSum;
+	double paintSum;
+	double exportSum;
+	double movedSum;
+	int fellAsleep;
+	uint64_t weedHash;
+#endif
 } Crowd;
 
 typedef struct Spawn
@@ -158,11 +190,128 @@ typedef struct Spawn
 	int workers;
 	int order;
 	int churn;
+	int idle;
+	int fast;
 	const float* x;
 	const float* y;
 	const int* createOrder;
 	const int* wakeOrder;
 } Spawn;
+
+#if defined( CROWD_WEED )
+// Weed mode: the k-th body made (buildings first, then the walkers in creation order) sits at this slot: 40 runs of
+// slots with half a run of empty slots after each.
+static int g_runLength = 1;
+
+static int weed_slot( int k )
+{
+	return ( k / g_runLength ) * ( g_runLength + g_runLength / 2 ) + k % g_runLength;
+}
+
+// Every K-th walker is fast (K = bodyCount / fast), none without fast walkers.
+static bool weed_is_fast( const Spawn* spawn, int i )
+{
+	return spawn->fast > 0 && i % ( spawn->bodyCount / spawn->fast > 0 ? spawn->bodyCount / spawn->fast : 1 ) == 0;
+}
+
+static uint64_t hash_words( uint64_t h, const void* data, int count )
+{
+	const uint32_t* w = (const uint32_t*)data;
+	for ( int i = 0; i < count; ++i )
+	{
+		h ^= w[i];
+		h *= 1099511628211ull;
+	}
+	return h;
+}
+
+static uint64_t hash_bytes( uint64_t h, const uint8_t* p, int count )
+{
+	for ( int i = 0; i < count; ++i )
+	{
+		h ^= p[i];
+		h *= 1099511628211ull;
+	}
+	return h;
+}
+
+// After each step: the moved list in order with its fell-asleep flags, then every slot's sleeping flag and state
+// channels, chained onto the run's hash.
+static void weed_hash_step( Crowd* crowd )
+{
+	uint64_t h = crowd->weedHash;
+	h = hash_words( h, g_body_moved, g_body_move_count );
+	h = hash_bytes( h, g_body_fell_asleep, g_body_move_count );
+	h = hash_bytes( h, g_sleeping_buffer, g_slot_high_water );
+	for ( int channel = 0; channel < B2_STATE_EXPORT_CHANNELS; ++channel )
+	{
+		h = hash_words( h, g_state_buffer + (size_t)channel * (size_t)g_capacity, g_slot_high_water );
+	}
+	crowd->weedHash = h;
+}
+
+static void create_weed_crowd( Crowd* crowd, const Spawn* spawn )
+{
+	int total = spawn->buildingCount + spawn->bodyCount;
+	g_runLength = ( total + 39 ) / 40;
+	if ( g_runLength < 1 )
+		g_runLength = 1;
+	int capacity = weed_slot( total - 1 ) + 1 + g_runLength / 2;
+	crowd->slots = (int*)malloc( sizeof( int ) * (size_t)spawn->bodyCount );
+	crowd->worldPacked = create_world( 0.0f, 0.0f, 100.0f, 30.0f, 0.7f, 1000.0f, 50000.0f, spawn->workers );
+	crowd->world = unpack_world_id( crowd->worldPacked );
+	world_enable_sleeping( crowd->worldPacked, 1 );
+	if ( crowd->reorder < 0 )
+	{
+		world_set_awake_reorder_interval( crowd->worldPacked, -crowd->reorder );
+	}
+	if ( bind_game_buffers( capacity, 0 ) == 0 )
+	{
+		fprintf( stderr, "bind_game_buffers(%d) failed\n", capacity );
+		exit( 1 );
+	}
+
+	// Buildings: static boxes 40 to 160 px a side, the draws in the order the plain mode makes them.
+	float side = spawn->side;
+	int k = 0;
+	for ( int i = 0; i < spawn->buildingCount; ++i, ++k )
+	{
+		float x = next_unit() * side;
+		float y = next_unit() * side;
+		float hx = 20.0f + 60.0f * next_unit();
+		float hy = 20.0f + 60.0f * next_unit();
+		create_body_box( crowd->worldPacked, b2_game_static, x, y, 0.0f, hx, hy, 0.0f, 0.0f, 1.0f, 0.6f, 0.0f, 0.0f,
+						 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0, 0, 0u, 0xffffffffu, 0, 0, weed_slot( k ) );
+	}
+
+	for ( int c = 0; c < spawn->bodyCount; ++c, ++k )
+	{
+		int i = spawn->createOrder[c];
+		bool fast = weed_is_fast( spawn, i );
+		int slot = create_body_circle( crowd->worldPacked, b2_game_dynamic, spawn->x[i], spawn->y[i], 0.0f, spawn->radius,
+									   0.0f, 0.0f, 1.0f, 0.6f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0, 0, 0u,
+									   0xffffffffu, 0, fast ? 0 : 1, weed_slot( k ) );
+		crowd->slots[i] = slot;
+		crowd->walkers[i] = slot_body( slot );
+		if ( fast && ( i / ( spawn->bodyCount / spawn->fast > 0 ? spawn->bodyCount / spawn->fast : 1 ) ) % 2 == 1 )
+		{
+			b2Body_SetBullet( crowd->walkers[i], true );
+		}
+	}
+
+	if ( spawn->wakeOrder != NULL )
+	{
+		for ( int i = 0; i < spawn->bodyCount; ++i )
+		{
+			body_set_awake( crowd->slots[i], 0 );
+		}
+		for ( int c = 0; c < spawn->bodyCount; ++c )
+		{
+			body_set_awake( crowd->slots[spawn->wakeOrder[c]], 1 );
+		}
+	}
+}
+#endif
 
 static void create_crowd( Crowd* crowd, const Spawn* spawn, int reorder, int measured )
 {
@@ -171,6 +320,11 @@ static void create_crowd( Crowd* crowd, const Spawn* spawn, int reorder, int mea
 	crowd->times = (double*)malloc( sizeof( double ) * (size_t)measured );
 	crowd->costs = (double*)malloc( sizeof( double ) * (size_t)measured );
 	crowd->walkers = (b2BodyId*)malloc( sizeof( b2BodyId ) * (size_t)spawn->bodyCount );
+#if defined( CROWD_WEED )
+	crowd->weedHash = 1469598103934665603ull;
+	create_weed_crowd( crowd, spawn );
+	return;
+#endif
 
 	b2WorldDef worldDef = b2DefaultWorldDef();
 	worldDef.gravity = (b2Vec2){ 0.0f, 0.0f };
@@ -238,10 +392,31 @@ static void step_crowd( Crowd* crowd, int step, int warmup, float dt )
 		outsideReorderMs = r1 - r0;
 	}
 
+#if defined( CROWD_WEED )
+	double paint0 = g_weed_step_ms[0];
+	double export0 = g_weed_step_ms[1];
+	double t0 = emscripten_get_now();
+	step_world( crowd->worldPacked, dt, 4 );
+	double t1 = emscripten_get_now();
+	b2Profile profile = b2World_GetProfile( crowd->world );
+	int fellAsleep = 0;
+	for ( int i = 0; i < g_body_move_count; ++i )
+		fellAsleep += g_body_fell_asleep[i];
+	crowd->fellAsleep += fellAsleep;
+	if ( step >= warmup )
+	{
+		crowd->b2StepSum += profile.step;
+		crowd->paintSum += g_weed_step_ms[0] - paint0;
+		crowd->exportSum += g_weed_step_ms[1] - export0;
+		crowd->movedSum += g_body_move_count;
+	}
+	weed_hash_step( crowd );
+#else
 	double t0 = emscripten_get_now();
 	b2World_Step( crowd->world, dt, 4 );
 	double t1 = emscripten_get_now();
 	b2Profile profile = b2World_GetProfile( crowd->world );
+#endif
 
 	// The reorder's own time: timed here when called from outside, read from the profile when the step ran it.
 	double reorderMs = crowd->reorder > 0 ? outsideReorderMs : profile.reorder;
@@ -352,6 +527,13 @@ static void print_crowd( Crowd* crowd, const Spawn* spawn, int stepCount, int wa
 			crowd->measuredReorderMax, crowd->measuredCycles > 0 ? crowd->measuredReorderAll / crowd->measuredCycles : 0.0,
 			( sum + crowd->measuredReorderSum ) / measured, crowd->costs[p99Index], crowd->costs[measured - 1] );
 
+#if defined( CROWD_WEED )
+	printf( "\"weed\":1,\"idle\":%d,\"fast\":%d,\"b2StepMs\":%.4f,\"wrapperMs\":%.4f,\"paintMs\":%.4f,\"exportMs\":%.4f,"
+			"\"movedMean\":%.1f,\"fellAsleep\":%d,\"weedHash\":\"%016llx\",",
+			spawn->idle, spawn->fast, crowd->b2StepSum / measured, ( sum - crowd->b2StepSum ) / measured,
+			crowd->paintSum / measured, crowd->exportSum / measured, crowd->movedSum / measured, crowd->fellAsleep,
+			(unsigned long long)crowd->weedHash );
+#endif
 	b2Counters c = b2World_GetCounters( crowd->world );
 	printf( "\"bodies\":%d,\"buildings\":%d,\"steps\":%d,\"warmup\":%d,\"workers\":%d,"
 			"\"meanMs\":%.4f,\"medianMs\":%.4f,\"p95Ms\":%.4f,\"p99Ms\":%.4f,\"maxMs\":%.4f,"
@@ -367,6 +549,9 @@ static void print_crowd( Crowd* crowd, const Spawn* spawn, int stepCount, int wa
 static void destroy_crowd( Crowd* crowd )
 {
 	b2DestroyWorld( crowd->world );
+#if defined( CROWD_WEED )
+	free( crowd->slots );
+#endif
 	free( crowd->walkers );
 	free( crowd->times );
 	free( crowd->costs );
@@ -387,6 +572,21 @@ int main( int argc, char** argv )
 	int pairReorder = argc > 9 ? atoi( argv[9] ) : 0;
 	int churn = argc > 10 ? atoi( argv[10] ) : 0;
 	int perStep = argc > 11 ? atoi( argv[11] ) : 0;
+	int idle = argc > 12 ? atoi( argv[12] ) : 0;
+	int fast = argc > 13 ? atoi( argv[13] ) : 0;
+#if defined( CROWD_WEED )
+	if ( pairReorder != 0 )
+	{
+		fprintf( stderr, "weed mode steps one world (the glue's tables are global): no pairReorder\n" );
+		return 1;
+	}
+#else
+	if ( idle != 0 || fast != 0 )
+	{
+		fprintf( stderr, "idle and fast are weed mode options\n" );
+		return 1;
+	}
+#endif
 	if ( warmup >= stepCount )
 		warmup = stepCount / 2;
 	if ( window < 1 )
@@ -401,6 +601,8 @@ int main( int argc, char** argv )
 	spawn.workers = workers;
 	spawn.order = order;
 	spawn.churn = churn;
+	spawn.idle = idle;
+	spawn.fast = fast;
 
 	b2SetLengthUnitsPerMeter( 100.0f );
 
@@ -481,11 +683,16 @@ int main( int argc, char** argv )
 			churnRng ^= churnRng >> 17;
 			churnRng ^= churnRng << 5;
 			int i = (int)( churnRng % (uint32_t)bodyCount );
+#if defined( CROWD_WEED )
+			body_set_awake( crowds[0].slots[i], 0 );
+			body_set_awake( crowds[0].slots[i], 1 );
+#else
 			for ( int k = 0; k < crowdCount; ++k )
 			{
 				b2Body_SetAwake( crowds[k].walkers[i], false );
 				b2Body_SetAwake( crowds[k].walkers[i], true );
 			}
+#endif
 		}
 
 		for ( int i = 0; i < bodyCount; ++i )
@@ -493,8 +700,37 @@ int main( int argc, char** argv )
 			heading[i] += ( next_unit() - 0.5f ) * 0.2f;
 			float h = heading[i];
 			b2Vec2 v = { speed[i] * cosf( h ), speed[i] * sinf( h ) };
+#if defined( CROWD_WEED )
+			// Weed mode: the glue's commands. Fast walkers at 3000 px/s, spinning, back at their spawn place every 60
+			// steps; idle ones stand still in turns of 240 steps (stopped once, then left to fall asleep).
+			int slot = crowds[0].slots[i];
+			if ( weed_is_fast( &spawn, i ) )
+			{
+				if ( step % 60 == 0 )
+				{
+					float turn = 0.37f * (float)( i + step );
+					body_set_transform( slot, spawnX[i], spawnY[i], cosf( turn ), sinf( turn ) );
+					body_set_angular_velocity( slot, 4.0f );
+				}
+				body_set_linear_velocity( slot, 3000.0f * cosf( h ), 3000.0f * sinf( h ) );
+				continue;
+			}
+			if ( i % 100 < idle )
+			{
+				int turnNow = ( ( step + i * 37 ) / 240 ) & 1;
+				int turnBefore = step > 0 ? ( ( step - 1 + i * 37 ) / 240 ) & 1 : 0;
+				if ( turnNow == 1 )
+				{
+					if ( turnBefore == 0 )
+						body_set_linear_velocity( slot, 0.0f, 0.0f );
+					continue;
+				}
+			}
+			body_set_linear_velocity( slot, v.x, v.y );
+#else
 			for ( int k = 0; k < crowdCount; ++k )
 				b2Body_SetLinearVelocity( crowds[k].walkers[i], v );
+#endif
 		}
 
 		for ( int k = 0; k < crowdCount; ++k )
