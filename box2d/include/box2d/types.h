@@ -559,6 +559,7 @@ typedef struct b2Profile
 	float bullets;			   ///< profile
 	float sleepIslands;		   ///< profile
 	float sensors;			   ///< profile
+	float reorder;			   ///< WeedJS E-322: the awake reorder that started this step (0 in a step without one)
 } b2Profile;
 
 /// Counters that give details of the simulation size.

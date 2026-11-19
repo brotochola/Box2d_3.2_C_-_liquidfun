@@ -945,7 +945,9 @@ void b2World_Step( b2WorldId worldId, float timeStep, int subStepCount )
 	if ( world->awakeReorderInterval > 0 && timeStep > 0.0f &&
 		 world->stepIndex % (uint64_t)world->awakeReorderInterval == 0 )
 	{
+		uint64_t reorderTicks = b2GetTicks();
 		b2ReorderAwakeSet( world );
+		world->profile.reorder = b2GetMilliseconds( reorderTicks );
 	}
 
 	// Update collision pairs and create contacts
