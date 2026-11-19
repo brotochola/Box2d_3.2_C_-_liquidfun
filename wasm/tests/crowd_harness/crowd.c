@@ -28,6 +28,15 @@
 // sets the world to do the same every -N steps at the start of the step (b2World_SetAwakeReorderInterval), whose time then
 // lands in the step. The reorder changes no result: every reorder value must print the poseHash of reorder 0.
 //
+// The tail (WeedJS E-322 pool): a reorder costs its whole time in one step, so the output also gives the measured steps'
+// p99 and longest step (p99Ms, maxMs), and the same with the reorder called from outside added to the step it preceded
+// (p99WithReorderMs, maxWithReorderMs). The reorder's own time per occurrence is reorderMeanMs (every reorder of the run)
+// and reorderMaxMs (the measured ones): with N < 0 it is read from b2Profile.reorder, inside the step, where the step's
+// workers are already spinning, as in WeedJS.
+//
+// perStep 1: every measured step prints a line to stderr as it runs (its time in each world, and the reorder's when one
+// ran), so a long run can be watched.
+//
 // pairReorder M (not 0): a second crowd, the same in every input, in a second world of the same process, with reorder M
 // instead of reorder N. The two worlds step in turn (the first one first on even steps, the second one first on odd
 // steps), so whatever else the machine does lands on both; the output gains "pair" with the second crowd's numbers, and
@@ -38,7 +47,8 @@
 // order keeps drifting from the id order through the run. It changes the run (a woken walker restarts from rest), the
 // same way in both worlds of a pair.
 //
-// Args (all optional): bodies steps warmup workers seed order window reorder pairReorder churn
+// Args (all optional): bodies steps warmup workers seed order window reorder pairReorder churn perStep
+#include <stdbool.h>
 #include "box2d/box2d.h"
 #include "box2d/math_functions.h"
 
@@ -119,10 +129,17 @@ typedef struct Crowd
 	b2WorldId world;
 	b2BodyId* walkers;
 	int reorder;
+	// The measured steps' own time (a reorder inside the step included), and the same plus the reorder called from
+	// outside before it.
 	double* times;
+	double* costs;
 	double reorderSum;
 	double measuredReorderSum;
+	double measuredReorderMax;
 	int reorderCount;
+	// The last step's time and its reorder's (0 without one), for the per-step lines.
+	double lastMs;
+	double lastReorderMs;
 #define B2_HARNESS_DECLARE( name ) double stage_##name;
 	B2_HARNESS_STAGES( B2_HARNESS_DECLARE )
 } Crowd;
@@ -147,6 +164,7 @@ static void create_crowd( Crowd* crowd, const Spawn* spawn, int reorder, int mea
 	memset( crowd, 0, sizeof( Crowd ) );
 	crowd->reorder = reorder;
 	crowd->times = (double*)malloc( sizeof( double ) * (size_t)measured );
+	crowd->costs = (double*)malloc( sizeof( double ) * (size_t)measured );
 	crowd->walkers = (b2BodyId*)malloc( sizeof( b2BodyId ) * (size_t)spawn->bodyCount );
 
 	b2WorldDef worldDef = b2DefaultWorldDef();
@@ -206,23 +224,40 @@ static void create_crowd( Crowd* crowd, const Spawn* spawn, int reorder, int mea
 
 static void step_crowd( Crowd* crowd, int step, int warmup, float dt )
 {
+	double outsideReorderMs = 0.0;
 	if ( crowd->reorder > 0 && step % crowd->reorder == 0 )
 	{
 		double r0 = emscripten_get_now();
 		b2World_ReorderAwakeBodies( crowd->world );
 		double r1 = emscripten_get_now();
-		crowd->reorderSum += r1 - r0;
-		crowd->reorderCount += 1;
-		crowd->measuredReorderSum += step >= warmup ? r1 - r0 : 0.0;
+		outsideReorderMs = r1 - r0;
 	}
 
 	double t0 = emscripten_get_now();
 	b2World_Step( crowd->world, dt, 4 );
 	double t1 = emscripten_get_now();
+	b2Profile profile = b2World_GetProfile( crowd->world );
+
+	// The reorder's own time: timed here when called from outside, read from the profile when the step ran it.
+	double reorderMs = crowd->reorder > 0 ? outsideReorderMs : profile.reorder;
+	bool reordered = crowd->reorder > 0 ? step % crowd->reorder == 0 : profile.reorder > 0.0f;
+	if ( reordered )
+	{
+		crowd->reorderSum += reorderMs;
+		crowd->reorderCount += 1;
+	}
+	crowd->lastMs = t1 - t0;
+	crowd->lastReorderMs = reordered ? reorderMs : 0.0;
+
 	if ( step >= warmup )
 	{
 		crowd->times[step - warmup] = t1 - t0;
-		b2Profile profile = b2World_GetProfile( crowd->world );
+		crowd->costs[step - warmup] = t1 - t0 + outsideReorderMs;
+		crowd->measuredReorderSum += outsideReorderMs;
+		if ( reordered && reorderMs > crowd->measuredReorderMax )
+		{
+			crowd->measuredReorderMax = reorderMs;
+		}
 #define B2_HARNESS_ADD( name ) crowd->stage_##name += profile.name;
 		B2_HARNESS_STAGES( B2_HARNESS_ADD )
 	}
@@ -251,6 +286,8 @@ static void print_crowd( Crowd* crowd, const Spawn* spawn, int stepCount, int wa
 		windowMeans[w] = windowSum / ( last - first );
 	}
 	qsort( times, (size_t)measured, sizeof( double ), compare_double );
+	qsort( crowd->costs, (size_t)measured, sizeof( double ), compare_double );
+	int p99Index = ( measured * 99 ) / 100;
 
 	// E-322: the id distance of the walker pairs in contact (each pair once: from its lower id).
 	int pairCount = 0, nearPairs = 0;
@@ -302,18 +339,20 @@ static void print_crowd( Crowd* crowd, const Spawn* spawn, int stepCount, int wa
 		printf( "%s%.4f", w > 0 ? "," : "", windowMeans[w] );
 	printf( "],\"order\":%d,\"window\":%d,\"walkerPairs\":%d,\"nearPairShare\":%.4f,\"medianIdDistance\":%d,", spawn->order,
 			window, pairCount, pairCount > 0 ? (double)nearPairs / pairCount : 0.0, medianDistance );
-	printf( "\"churn\":%d,\"reorder\":%d,\"reorderCount\":%d,\"reorderMeanMs\":%.4f,\"meanWithReorderMs\":%.4f,",
+	printf( "\"churn\":%d,\"reorder\":%d,\"reorderCount\":%d,\"reorderMeanMs\":%.4f,\"reorderMaxMs\":%.4f,"
+			"\"meanWithReorderMs\":%.4f,\"p99WithReorderMs\":%.4f,\"maxWithReorderMs\":%.4f,",
 			spawn->churn, crowd->reorder, crowd->reorderCount, crowd->reorderCount > 0 ? crowd->reorderSum / crowd->reorderCount : 0.0,
-			( sum + crowd->measuredReorderSum ) / measured );
+			crowd->measuredReorderMax, ( sum + crowd->measuredReorderSum ) / measured, crowd->costs[p99Index],
+			crowd->costs[measured - 1] );
 
 	b2Counters c = b2World_GetCounters( crowd->world );
 	printf( "\"bodies\":%d,\"buildings\":%d,\"steps\":%d,\"warmup\":%d,\"workers\":%d,"
-			"\"meanMs\":%.4f,\"medianMs\":%.4f,\"p95Ms\":%.4f,"
+			"\"meanMs\":%.4f,\"medianMs\":%.4f,\"p95Ms\":%.4f,\"p99Ms\":%.4f,\"maxMs\":%.4f,"
 			"\"contacts\":%d,\"awakeContacts\":%d,\"recycledContacts\":%d,\"islands\":%d,"
 			"\"poseHash\":\"%016llx\"",
 			bodyCount, spawn->buildingCount, stepCount, warmup, spawn->workers, sum / measured, times[measured / 2],
-			times[( measured * 95 ) / 100], c.contactCount, c.awakeContactCount, c.recycledContactCount, c.islandCount,
-			(unsigned long long)hash );
+			times[( measured * 95 ) / 100], times[p99Index], times[measured - 1], c.contactCount, c.awakeContactCount,
+			c.recycledContactCount, c.islandCount, (unsigned long long)hash );
 
 	free( windowMeans );
 }
@@ -323,6 +362,7 @@ static void destroy_crowd( Crowd* crowd )
 	b2DestroyWorld( crowd->world );
 	free( crowd->walkers );
 	free( crowd->times );
+	free( crowd->costs );
 }
 
 int main( int argc, char** argv )
@@ -339,6 +379,7 @@ int main( int argc, char** argv )
 	int reorder = argc > 8 ? atoi( argv[8] ) : 0;
 	int pairReorder = argc > 9 ? atoi( argv[9] ) : 0;
 	int churn = argc > 10 ? atoi( argv[10] ) : 0;
+	int perStep = argc > 11 ? atoi( argv[11] ) : 0;
 	if ( warmup >= stepCount )
 		warmup = stepCount / 2;
 	if ( window < 1 )
@@ -451,6 +492,18 @@ int main( int argc, char** argv )
 
 		for ( int k = 0; k < crowdCount; ++k )
 			step_crowd( crowds + ( ( step & 1 ) == 0 ? k : crowdCount - 1 - k ), step, warmup, dt );
+
+		if ( perStep != 0 && step >= warmup )
+		{
+			fprintf( stderr, "step %4d", step );
+			for ( int k = 0; k < crowdCount; ++k )
+			{
+				fprintf( stderr, "  %s %7.3f ms", k == 0 ? "A" : "B", crowds[k].lastMs );
+				if ( crowds[k].lastReorderMs > 0.0 )
+					fprintf( stderr, " (reorder %.3f)", crowds[k].lastReorderMs );
+			}
+			fprintf( stderr, "\n" );
+		}
 	}
 
 	printf( "{" );

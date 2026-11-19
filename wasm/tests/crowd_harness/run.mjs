@@ -3,7 +3,7 @@
 //
 //   node wasm/tests/crowd_harness/run.mjs --build build_wasm_weed_ltofull [--build ../other/build_wasm_weed_ltofull]
 //        [--rounds 4] [--bodies 38000] [--steps 600] [--warmup 120] [--workers 4] [--seed 2654435769]
-//        [--orders 0,1,2] [--window 60] [--reorders 0,30,120,600] [--pairs 30,120,600] [--churn 100]
+//        [--orders 0,1,2] [--window 60] [--reorders 0,30,120,600] [--pairs 30,120,600] [--churn 100] [--per-step 1]
 //
 // --orders (WeedJS E-322): the walkers' creation orders to run with each build (crowd.c: 0 spawn order, 1 Morton order
 // of the spawn places, 2 spawn order with the awake set shuffled); each build and order is an arm, alternated round by
@@ -17,6 +17,10 @@
 // is an arm, and each run is its own A/B. On a machine that other work shares, use this for any claim of a few percent.
 // --churn (WeedJS E-322): walkers that fall asleep and wake before every step (crowd.c's churn), so the awake order keeps
 // drifting as Predator's does.
+// --per-step 1 (WeedJS E-322 pool): every measured step prints a line to stderr as it runs (crowd.c's perStep).
+// The tail (WeedJS E-322 pool): each run also gives the measured steps' p99 and longest step, with and without the
+// reorder called from outside added, and the reorder's longest occurrence; with a negative reorder value the reorder runs
+// inside the step (where WeedJS runs it) and its own time comes from b2Profile.reorder.
 //
 // --build is a build folder of build_for_weed.bat (or the same CMake flags): it holds box2d/src/libbox2d.a,
 // and the include folder is the box2d/include of the checkout around it. Needs emcc on PATH (emsdk_env).
@@ -32,13 +36,14 @@ import { fileURLToPath } from 'node:url';
 const here = path.dirname(fileURLToPath(import.meta.url));
 const args = process.argv.slice(2);
 const builds = [];
-const opt = { rounds: 4, bodies: 38000, steps: 600, warmup: 120, workers: 4, seed: 2654435769, window: 60, churn: 0 };
+const opt = { rounds: 4, bodies: 38000, steps: 600, warmup: 120, workers: 4, seed: 2654435769, window: 60, churn: 0, perStep: 0 };
 let orders = [0];
 let reorders = [0];
 let pairs = [];
 const list = (value) => String(value).split(',').map(Number);
 for (let i = 0; i < args.length; i++) {
-  const key = args[i].replace(/^--/, '');
+  // --per-step sets opt.perStep.
+  const key = args[i].replace(/^--/, '').replace(/-([a-z])/g, (_, c) => c.toUpperCase());
   const value = args[++i];
   if (key === 'build') builds.push(path.resolve(value));
   else if (key === 'orders') orders = list(value);
@@ -87,8 +92,8 @@ for (let round = 0; round < opt.rounds; round++) {
     const { b, o, r, p } = arms[a];
     const line = execFileSync(process.execPath, [
       programs[b], String(opt.bodies), String(opt.steps), String(opt.warmup), String(opt.workers), String(opt.seed),
-      String(o), String(opt.window), String(r), String(p), String(opt.churn),
-    ], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 }).trim().split('\n').pop();
+      String(o), String(opt.window), String(r), String(p), String(opt.churn), String(opt.perStep),
+    ], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, stdio: ['ignore', 'pipe', 'inherit'] }).trim().split('\n').pop();
     const result = JSON.parse(line);
     runs[a].push(result);
     console.log(JSON.stringify({ arm: a, build: b, round, ...result }));
@@ -117,6 +122,11 @@ if (pairs.length > 0) {
       medianMeanMs: fixed(median(list.map((r) => r.meanMs))),
       medianPairMeanMs: fixed(median(list.map((r) => r.pair.meanMs))),
       medianPairReorderMs: fixed(median(list.map((r) => r.pair.reorderMeanMs))),
+      medianPairReorderMaxMs: fixed(median(list.map((r) => r.pair.reorderMaxMs))),
+      medianP99Ms: fixed(median(list.map((r) => r.p99WithReorderMs))),
+      medianPairP99Ms: fixed(median(list.map((r) => r.pair.p99WithReorderMs))),
+      medianMaxMs: fixed(median(list.map((r) => r.maxWithReorderMs))),
+      medianPairMaxMs: fixed(median(list.map((r) => r.pair.maxWithReorderMs))),
       medianDeltaPct: fixed(median(stepDeltas)),
       medianDeltaWithReorderPct: fixed(median(deltas)),
       deltasWithReorderPct: deltas.map(fixed),
@@ -139,6 +149,9 @@ const summary = runs.map((list, a) => ({
   medianMeanMs: fixed(median(list.map((r) => r.meanMs))),
   medianMeanWithReorderMs: fixed(median(list.map((r) => r.meanWithReorderMs ?? r.meanMs))),
   medianReorderMs: fixed(median(list.map((r) => r.reorderMeanMs ?? 0))),
+  medianReorderMaxMs: fixed(median(list.map((r) => r.reorderMaxMs ?? 0))),
+  medianP99Ms: fixed(median(list.map((r) => r.p99WithReorderMs ?? r.p95Ms))),
+  medianMaxMs: fixed(median(list.map((r) => r.maxWithReorderMs ?? 0))),
   means: list.map((r) => r.meanMs),
   stages: Object.fromEntries(stageNames.map((k) => [k, fixed(median(list.map((r) => r.stages[k])))])),
   poseHashes: [...new Set(list.map((r) => r.poseHash))],
