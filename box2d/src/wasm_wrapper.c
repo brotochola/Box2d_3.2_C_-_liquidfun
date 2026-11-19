@@ -2577,6 +2577,25 @@ void step_world( uint32_t worldPacked, float timeStep, int subStepCount )
 	export_all_joints();
 }
 
+/* WeedJS prime (SST-15): the pair update, the narrow phase and the sensors of a step, with no solver and no time
+   (b2World_Step with dt 0 skips b2Solve), so the bodies made before the start have their contacts and first manifolds
+   before the first step: in that step every contact was new (Predator by night's first step 46 ms warm, 87 ms cold;
+   later ones 10-15). The contact and sensor events go out, so the begin-touch events of bodies spawned touching reach
+   the game once; the step after reports only what changes from here.
+   Left to the next step_world: the sleep paint (no move event would clear it here), the bound accelerations (only the
+   solver takes them), LiquidFun, the moved bodies, the joints, the profile. A dt-0 step advances no step index, no
+   sleep timer and no awake reorder. The contacts it makes recycle in the next step (their poses have not moved), so
+   that step's manifold separations differ from fresh ones by rounding. */
+EMSCRIPTEN_KEEPALIVE
+void collide_world( uint32_t worldPacked )
+{
+	b2WorldId worldId = unpack_world_id( worldPacked );
+	clear_event_counts();
+	b2World_Step( worldId, 0.0f, 1 );
+	export_contact_events( worldId );
+	export_sensor_events( worldId );
+}
+
 EMSCRIPTEN_KEEPALIVE
 int get_state_byte_offset( void )
 {
