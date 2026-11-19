@@ -11,6 +11,7 @@
 #include "joint.h"
 #include "parallel_for.h"
 #include "physics_world.h"
+#include "state_export.h"
 
 #include <limits.h>
 #include <string.h>
@@ -239,6 +240,8 @@ void b2TrySleepIsland( b2World* world, int islandId )
 				B2_ASSERT( moveEvent->bodyId.index1 - 1 == bodyId );
 				B2_ASSERT( moveEvent->bodyId.generation == body->generation );
 				moveEvent->fellAsleep = true;
+				// WeedJS E-325: the step's moved entry too (step_world's export compacts those, not the move events).
+				b2WeedBodyFellAsleep( body->bodyMoveIndex, (intptr_t)body->userData );
 				body->bodyMoveIndex = B2_NULL_INDEX;
 			}
 

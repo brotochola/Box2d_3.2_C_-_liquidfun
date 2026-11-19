@@ -641,6 +641,16 @@ static void export_joint_events( b2WorldId worldId )
 	write_event_header_count( b2_event_joint_event_count, count );
 }
 
+/* WeedJS E-325: the moved list WeedJS rewrites the spatial grid from, compacted in awake order from the entries the
+   step's finalize (and bullet stage) wrote at each awake body's sim index: its slot when its export found the pose
+   changed, -1 when it did not (E-181: Box2D finalizes every awake body, moved or not), the slot with
+   B2_WEED_MOVED_FELL_ASLEEP when the step put it to sleep. The finalize exports after continuous collision, so every
+   pose and velocity in the channels is the step's last one (E-182's re-export after a time of impact is gone, and E-305's
+   velocities were already the ones it exported). This pass reads a 4-byte entry per awake body in order, where it read
+   each move event, the still flag at a random slot and, per moved body, its four pose channels the finalize had just
+   written on other cores. A body that fell asleep is exported whole with its velocities after the step (b2Body_Get*:
+   zero asleep, or what LiquidFun's coupling gave it) and flagged sleeping, as before. With LiquidFun in the world every
+   other awake body's velocities are read again too, since the coupling changes them after the finalize. */
 static void export_body_move_events( b2WorldId worldId )
 {
 	g_body_move_count = 0;
@@ -650,68 +660,54 @@ static void export_body_move_events( b2WorldId worldId )
 	}
 
 	b2BodyEvents events = b2World_GetBodyEvents( worldId );
+	int movedCapacity = 0;
+	const int32_t* moved = b2WeedMovedBodies( &movedCapacity );
+	int awakeCount = events.moveCount < movedCapacity ? events.moveCount : movedCapacity;
 	int count = 0;
-	for ( int i = 0; i < events.moveCount; ++i )
+	for ( int i = 0; i < awakeCount; ++i )
 	{
+		int32_t entry = moved[i];
+		if ( entry < 0 )
+		{
+			continue;
+		}
 		if ( count >= g_capacity )
 		{
 			break;
 		}
-
-		int slot = -1;
-		intptr_t fromEvent = (intptr_t)events.moveEvents[i].userData;
-		if ( fromEvent >= 0 && fromEvent < g_capacity )
+		if ( ( entry & B2_WEED_MOVED_FELL_ASLEEP ) == 0 )
 		{
-			slot = (int)fromEvent;
-		}
-		else
-		{
-			slot = slot_from_body( events.moveEvents[i].bodyId );
-		}
-		if ( slot < 0 )
-		{
+			g_body_moved[count] = entry;
+			g_body_fell_asleep[count] = 0;
+			count++;
 			continue;
 		}
 
-		/* E-181: Box2D writes a move event for every awake body, moved or not. One whose pose the finalize export
-		   found unchanged is left out of the list WeedJS rewrites the spatial grid from, unless it fell asleep; with
-		   LiquidFun in the world its velocities are read again, since the coupling changes them after the finalize. */
-		if ( !events.moveEvents[i].fellAsleep && b2BodyStateWasStill( slot ) )
-		{
-			if ( g_particles != NULL )
-			{
-				b2BodyId stillId = events.moveEvents[i].bodyId;
-				b2ExportBodyVelocity( slot, b2Body_GetLinearVelocity( stillId ), b2Body_GetAngularVelocity( stillId ) );
-			}
-			continue;
-		}
-
+		int slot = entry & ~B2_WEED_MOVED_FELL_ASLEEP;
 		g_body_moved[count] = slot;
-		g_body_fell_asleep[count] = events.moveEvents[i].fellAsleep ? 1 : 0;
+		g_body_fell_asleep[count] = 1;
 		count++;
-
-		/* E-182: the solver's finalize exported this state already. The velocities are read again (LiquidFun's
-		   coupling changes them after the finalize); the pose only when it moved after it (continuous collision's
-		   time of impact) or the body fell asleep.
-		   E-305: without LiquidFun a body whose pose is the one the finalize exported keeps the velocities it exported
-		   too (continuous collision changes a velocity only with the pose), so they are not read again: two public
-		   calls a moved body (Predator: b2Body_GetLinearVelocity alone 22.8 ms/s of the physics thread). */
 		b2BodyId bodyId = events.moveEvents[i].bodyId;
-		if ( events.moveEvents[i].fellAsleep || b2BodyPoseDiffers( slot, events.moveEvents[i].transform ) )
-		{
-			b2ExportBodyState( slot, events.moveEvents[i].transform, b2Body_GetLinearVelocity( bodyId ),
-							   b2Body_GetAngularVelocity( bodyId ) );
-		}
-		else if ( g_particles != NULL )
-		{
-			b2ExportBodyVelocity( slot, b2Body_GetLinearVelocity( bodyId ), b2Body_GetAngularVelocity( bodyId ) );
-		}
-		if ( events.moveEvents[i].fellAsleep )
-		{
-			b2ExportBodySleeping( slot, 1 );
-		}
+		b2ExportBodyState( slot, events.moveEvents[i].transform, b2Body_GetLinearVelocity( bodyId ),
+						   b2Body_GetAngularVelocity( bodyId ) );
+		b2ExportBodySleeping( slot, 1 );
 	}
 	g_body_move_count = count;
+
+	if ( g_particles == NULL )
+	{
+		return;
+	}
+	for ( int i = 0; i < events.moveCount; ++i )
+	{
+		intptr_t slot = (intptr_t)events.moveEvents[i].userData;
+		if ( slot < 0 || slot >= g_capacity || events.moveEvents[i].fellAsleep )
+		{
+			continue;
+		}
+		b2BodyId bodyId = events.moveEvents[i].bodyId;
+		b2ExportBodyVelocity( (int)slot, b2Body_GetLinearVelocity( bodyId ), b2Body_GetAngularVelocity( bodyId ) );
+	}
 }
 
 static void export_profile_and_counters( b2WorldId worldId )

@@ -666,14 +666,9 @@ static void b2FinalizeBodiesTask( int startIndex, int endIndex, int workerIndex,
 		moveEvents[simIndex].bodyId = (b2BodyId){ sim->bodyId + 1, worldId, body->generation };
 		moveEvents[simIndex].userData = body->userData;
 		moveEvents[simIndex].fellAsleep = false;
-		{
-			intptr_t exportSlot = (intptr_t)body->userData;
-			int exportCapacity = b2GetStateExportCapacity();
-			if ( exportSlot >= 0 && exportSlot < exportCapacity )
-			{
-				b2ExportBodyStateIfMoved( (int)exportSlot, sim->transform, v, w );
-			}
-		}
+
+		// WeedJS E-325: a fast bullet's export waits for its time of impact (b2BulletBodyTask).
+		bool weedExportLater = false;
 
 		// reset applied force and torque
 		sim->force = b2Vec2_zero;
@@ -709,6 +704,7 @@ static void b2FinalizeBodiesTask( int startIndex, int endIndex, int workerIndex,
 				{
 					int bulletIndex = b2AtomicFetchAddInt( &stepContext->bulletBodyCount, 1 );
 					stepContext->bulletBodies[bulletIndex] = simIndex;
+					weedExportLater = true;
 				}
 				else
 				{
@@ -728,6 +724,15 @@ static void b2FinalizeBodiesTask( int startIndex, int endIndex, int workerIndex,
 			sim->center0 = sim->center;
 			sim->rotation0 = sim->transform.q;
 			body->sleepTime += timeStep;
+		}
+
+		// WeedJS E-181, E-325: the export after continuous collision, so it sees the pose and velocities the step ends
+		// with, and the body's moved entry at its sim index: step_world's export compacts those in order instead of walking
+		// every move event and reading back, from other cores, the poses written here.
+		if ( weedExportLater == false )
+		{
+			b2WeedExportAwakeBody( simIndex, (intptr_t)body->userData, sim->transform, state->linearVelocity,
+								   state->angularVelocity );
 		}
 
 		// Any single body in an island can keep it awake
@@ -1334,6 +1339,13 @@ static void b2BulletBodyTask( int startIndex, int endIndex, int workerIndex, voi
 	{
 		int simIndex = stepContext->bulletBodies[i];
 		b2SolveContinuous( stepContext->world, simIndex, taskContext, stepContext->dt );
+
+		// WeedJS E-325: the fast bullet's export, after its time of impact (the finalize left it).
+		b2BodySim* sim = stepContext->sims + simIndex;
+		b2BodyState* state = stepContext->states + simIndex;
+		b2Body* body = stepContext->world->bodies.data + sim->bodyId;
+		b2WeedExportAwakeBody( simIndex, (intptr_t)body->userData, sim->transform, state->linearVelocity,
+							   state->angularVelocity );
 	}
 
 	b2TracyCZoneEnd( bullet_body_task );
@@ -1383,6 +1395,8 @@ void b2Solve( b2World* world, b2StepContext* stepContext )
 
 		// prepare for move events
 		b2Array_Resize( world->bodyMoveEvents, awakeBodyCount );
+		// WeedJS E-325: and for the moved entries the finalize writes beside them.
+		b2WeedPrepareMoved( awakeBodyCount );
 
 		int workerCount = world->workerCount;
 

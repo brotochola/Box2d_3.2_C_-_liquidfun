@@ -9,9 +9,9 @@
 static float* g_channels[B2_STATE_EXPORT_CHANNELS];
 static uint8_t* g_sleeping = NULL;
 static int g_capacity;
-/* E-181: per slot, 1 when the last finalize export found the pose unchanged. */
-static uint8_t* g_still = NULL;
-static int g_still_capacity = 0;
+/* WeedJS E-325: the step's moved entries by sim index (b2WeedMovedBodies), and how many it has room for. */
+static int32_t* g_moved = NULL;
+static int g_moved_capacity = 0;
 
 /* WeedJS E-288: the accelerations bound for the next step (b2BindWeedAccelerations), taken once by its solver. */
 static b2WeedAccelColumns g_accel;
@@ -51,16 +51,6 @@ void b2BindWeedExport( float* x, float* y, float* rotation, float* vx, float* vy
 	g_channels[b2_weed_rot_c] = rotC;
 	g_channels[b2_weed_rot_s] = rotS;
 	g_sleeping = sleeping;
-	if ( entityCapacity > g_still_capacity )
-	{
-		free( g_still );
-		g_still = (uint8_t*)calloc( (size_t)entityCapacity, 1 );
-		g_still_capacity = g_still != NULL ? entityCapacity : 0;
-	}
-	else if ( g_still != NULL )
-	{
-		memset( g_still, 0, (size_t)g_still_capacity );
-	}
 	if ( entityCapacity <= 0 )
 	{
 		for ( int i = 0; i < B2_STATE_EXPORT_CHANNELS; ++i )
@@ -112,13 +102,14 @@ static void b2ExportMovedBodyState( int entityIndex, b2WorldTransform transform,
 	b2ExportBodySleeping( entityIndex, 0 );
 }
 
-void b2ExportBodyStateIfMoved( int entityIndex, b2WorldTransform transform, b2Vec2 linearVelocity, float angularVelocity )
+/* WeedJS E-181: the export of an awake body at the end of its step; 1 when it wrote the pose (the body moved), 0 when the
+   pose was the one the channels hold (only the velocities written). The caller has checked the index. */
+static int b2ExportBodyStateIfMoved( int entityIndex, b2WorldTransform transform, b2Vec2 linearVelocity, float angularVelocity )
 {
-	if ( g_channels[b2_weed_x] == NULL || g_channels[b2_weed_rot_c] == NULL || g_channels[b2_weed_rot_s] == NULL ||
-		 g_still == NULL || entityIndex < 0 || entityIndex >= g_capacity || entityIndex >= g_still_capacity )
+	if ( g_channels[b2_weed_x] == NULL || g_channels[b2_weed_rot_c] == NULL || g_channels[b2_weed_rot_s] == NULL )
 	{
 		b2ExportBodyState( entityIndex, transform, linearVelocity, angularVelocity );
-		return;
+		return 1;
 	}
 
 	/* The channels hold what the last export wrote (WeedJS reads them as Transform.x, y, rotC and rotS), and Box2D
@@ -130,12 +121,55 @@ void b2ExportBodyStateIfMoved( int entityIndex, b2WorldTransform transform, b2Ve
 		g_channels[b2_weed_vy][entityIndex] = linearVelocity.y;
 		g_channels[b2_weed_angular_velocity][entityIndex] = angularVelocity;
 		b2ExportBodySleeping( entityIndex, 0 );
-		g_still[entityIndex] = 1;
-		return;
+		return 0;
 	}
 
-	g_still[entityIndex] = 0;
 	b2ExportMovedBodyState( entityIndex, transform, linearVelocity, angularVelocity );
+	return 1;
+}
+
+void b2WeedPrepareMoved( int awakeBodyCount )
+{
+	if ( g_capacity <= 0 || awakeBodyCount <= g_moved_capacity )
+	{
+		return;
+	}
+	int capacity = awakeBodyCount + awakeBodyCount / 2;
+	int32_t* moved = (int32_t*)realloc( g_moved, sizeof( int32_t ) * (size_t)capacity );
+	if ( moved != NULL )
+	{
+		g_moved = moved;
+		g_moved_capacity = capacity;
+	}
+}
+
+const int32_t* b2WeedMovedBodies( int* capacity )
+{
+	*capacity = g_moved_capacity;
+	return g_moved;
+}
+
+void b2WeedExportAwakeBody( int simIndex, intptr_t userData, b2WorldTransform transform, b2Vec2 linearVelocity,
+							float angularVelocity )
+{
+	int32_t moved = -1;
+	if ( userData >= 0 && userData < g_capacity &&
+		 b2ExportBodyStateIfMoved( (int)userData, transform, linearVelocity, angularVelocity ) )
+	{
+		moved = (int32_t)userData;
+	}
+	if ( simIndex < g_moved_capacity )
+	{
+		g_moved[simIndex] = moved;
+	}
+}
+
+void b2WeedBodyFellAsleep( int moveIndex, intptr_t userData )
+{
+	if ( moveIndex >= 0 && moveIndex < g_moved_capacity && userData >= 0 && userData < g_capacity )
+	{
+		g_moved[moveIndex] = (int32_t)userData | B2_WEED_MOVED_FELL_ASLEEP;
+	}
 }
 
 void b2ExportBodyVelocity( int entityIndex, b2Vec2 linearVelocity, float angularVelocity )
@@ -147,26 +181,6 @@ void b2ExportBodyVelocity( int entityIndex, b2Vec2 linearVelocity, float angular
 	g_channels[b2_weed_vx][entityIndex] = linearVelocity.x;
 	g_channels[b2_weed_vy][entityIndex] = linearVelocity.y;
 	g_channels[b2_weed_angular_velocity][entityIndex] = angularVelocity;
-}
-
-int b2BodyPoseDiffers( int entityIndex, b2WorldTransform transform )
-{
-	if ( g_channels[b2_weed_x] == NULL || g_channels[b2_weed_rot_c] == NULL || g_channels[b2_weed_rot_s] == NULL ||
-		 entityIndex < 0 || entityIndex >= g_capacity )
-	{
-		return 1;
-	}
-	return g_channels[b2_weed_x][entityIndex] != (float)transform.p.x || g_channels[b2_weed_y][entityIndex] != (float)transform.p.y ||
-		   g_channels[b2_weed_rot_c][entityIndex] != transform.q.c || g_channels[b2_weed_rot_s][entityIndex] != transform.q.s;
-}
-
-int b2BodyStateWasStill( int entityIndex )
-{
-	if ( g_still == NULL || entityIndex < 0 || entityIndex >= g_still_capacity )
-	{
-		return 0;
-	}
-	return g_still[entityIndex];
 }
 
 void b2ExportBodySleeping( int entityIndex, int sleeping )

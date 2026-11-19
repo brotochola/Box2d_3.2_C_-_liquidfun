@@ -27,13 +27,23 @@ void b2BindWeedExport( float* x, float* y, float* rotation, float* vx, float* vy
 					   float* rotC, float* rotS, uint8_t* sleeping, int entityCapacity );
 int b2GetStateExportCapacity( void );
 void b2ExportBodyState( int entityIndex, b2WorldTransform transform, b2Vec2 linearVelocity, float angularVelocity );
-/* WeedJS E-181: b2ExportBodyState from the solver's finalize, except that a pose equal to the one the channels hold
-   writes the velocities only and notes the body still (b2BodyStateWasStill) until its next export. */
-void b2ExportBodyStateIfMoved( int entityIndex, b2WorldTransform transform, b2Vec2 linearVelocity, float angularVelocity );
-/* 1 when the body's last finalize export found its pose unchanged. */
-int b2BodyStateWasStill( int entityIndex );
-/* WeedJS E-182: 1 when the pose differs from what the channels hold (or they are not bound). */
-int b2BodyPoseDiffers( int entityIndex, b2WorldTransform transform );
+
+/* WeedJS E-325: the step's moved bodies by awake index (the finalize's sim index), which step_world's export compacts in
+   order into WeedJS's moved list: an awake body's slot when its export found the pose changed, -1 when it did not (or
+   the body has no slot), and the slot with B2_WEED_MOVED_FELL_ASLEEP for a body the step put to sleep. */
+#define B2_WEED_MOVED_FELL_ASLEEP 0x40000000
+/* Room for a step's awake bodies (the solver's setup, serial). Nothing without bound channels. */
+void b2WeedPrepareMoved( int awakeBodyCount );
+/* The array and how many entries it holds (0 and NULL before the first step with awake bodies). */
+const int32_t* b2WeedMovedBodies( int* capacity );
+/* WeedJS E-181, E-325: the export of an awake body at the end of its step (the finalize, or the bullet stage after a
+   fast bullet's time of impact), with the body's userData (its slot): b2ExportBodyState, except that a pose equal to the
+   one the channels hold writes the velocities only; the slot or -1 goes to the step's moved entry at simIndex. */
+void b2WeedExportAwakeBody( int simIndex, intptr_t userData, b2WorldTransform transform, b2Vec2 linearVelocity,
+							float angularVelocity );
+/* WeedJS E-325: a body put to sleep (b2TrySleepIsland) with its move index in the step that finalized it
+   (B2_NULL_INDEX when none): that step's moved entry gets B2_WEED_MOVED_FELL_ASLEEP. */
+void b2WeedBodyFellAsleep( int moveIndex, intptr_t userData );
 /* WeedJS E-181: the velocity channels alone. */
 void b2ExportBodyVelocity( int entityIndex, b2Vec2 linearVelocity, float angularVelocity );
 void b2ExportBodySleeping( int entityIndex, int sleeping );
