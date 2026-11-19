@@ -44,6 +44,13 @@ void b2WeedExportAwakeBody( int simIndex, intptr_t userData, b2WorldTransform tr
 /* WeedJS E-325: a body put to sleep (b2TrySleepIsland) with its move index in the step that finalized it
    (B2_NULL_INDEX when none): that step's moved entry gets B2_WEED_MOVED_FELL_ASLEEP. */
 void b2WeedBodyFellAsleep( int moveIndex, intptr_t userData );
+/* WeedJS E-327: rotation stamps, one word per block of 1 << B2_WEED_ROTATION_BLOCK_SHIFT slots, and the epoch word they
+   take. Whenever an export writes a slot's rotation (the step's export of a body that turned, and every whole export:
+   commands, creation, a body that fell asleep), its block gets the epoch, so WeedJS's publishPose copies rotations only in
+   the blocks stamped since the pose buffer it writes was last written; WeedJS advances the epoch after each publish.
+   NULL stamps (or none bound): nothing is stamped. */
+#define B2_WEED_ROTATION_BLOCK_SHIFT 6
+void b2BindWeedRotationStamps( int32_t* stamps, int32_t* epoch, int blockCount );
 /* WeedJS E-181: the velocity channels alone. */
 void b2ExportBodyVelocity( int entityIndex, b2Vec2 linearVelocity, float angularVelocity );
 void b2ExportBodySleeping( int entityIndex, int sleeping );

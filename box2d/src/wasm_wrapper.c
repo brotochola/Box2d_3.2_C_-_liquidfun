@@ -117,6 +117,11 @@ static float* g_mover_planes = NULL;
 static int32_t* g_body_moved = NULL;
 static uint8_t* g_body_fell_asleep = NULL;
 static int g_body_move_count = 0;
+/* WeedJS E-327: the rotation stamps (a word per block of 1 << B2_WEED_ROTATION_BLOCK_SHIFT slots), their epoch word on its
+   own line after them, malloc'd at bind_game_buffers (state_export.h). */
+static int32_t* g_rotation_stamps = NULL;
+static int32_t* g_rotation_epoch = NULL;
+static int g_rotation_stamp_count = 0;
 static float g_profile[5];
 static int32_t g_counters[7];
 /* g_capacity of each, malloc'd at bind_game_buffers (N-253). */
@@ -1359,6 +1364,24 @@ int bind_game_buffers( int maxBodies, int maxJoints )
 	b2BindWeedExport( g_state_buffer + 0 * maxBodies, g_state_buffer + 1 * maxBodies, g_state_buffer + 2 * maxBodies,
 					  g_state_buffer + 3 * maxBodies, g_state_buffer + 4 * maxBodies, g_state_buffer + 5 * maxBodies,
 					  g_state_buffer + 6 * maxBodies, g_state_buffer + 7 * maxBodies, g_sleeping_buffer, maxBodies );
+
+	/* WeedJS E-327: no block stamped yet (0) and the epoch at 1, so WeedJS's first publish into each pose buffer copies
+	   every rotation. Without them WeedJS copies every rotation each publish, as before. */
+	free( g_rotation_stamps );
+	g_rotation_stamp_count = ( maxBodies + ( 1 << B2_WEED_ROTATION_BLOCK_SHIFT ) - 1 ) >> B2_WEED_ROTATION_BLOCK_SHIFT;
+	int epochIndex = ( g_rotation_stamp_count + 15 ) & ~15;
+	g_rotation_stamps = (int32_t*)calloc( (size_t)epochIndex + 16, sizeof( int32_t ) );
+	if ( g_rotation_stamps == NULL )
+	{
+		g_rotation_epoch = NULL;
+		g_rotation_stamp_count = 0;
+	}
+	else
+	{
+		g_rotation_epoch = g_rotation_stamps + epochIndex;
+		*g_rotation_epoch = 1;
+	}
+	b2BindWeedRotationStamps( g_rotation_stamps, g_rotation_epoch, g_rotation_stamp_count );
 	return 1;
 }
 
@@ -2619,6 +2642,32 @@ EMSCRIPTEN_KEEPALIVE
 int get_sleeping_byte_offset( void )
 {
 	return g_sleeping_buffer == NULL ? 0 : (int)( (uintptr_t)g_sleeping_buffer );
+}
+
+/* WeedJS E-327: the rotation stamps (get_rotation_stamp_count words, one per 1 << get_rotation_block_shift slots) and the
+   epoch word they take; 0 when not bound. */
+EMSCRIPTEN_KEEPALIVE
+int get_rotation_stamps_byte_offset( void )
+{
+	return g_rotation_stamps == NULL ? 0 : (int)( (uintptr_t)g_rotation_stamps );
+}
+
+EMSCRIPTEN_KEEPALIVE
+int get_rotation_stamp_count( void )
+{
+	return g_rotation_stamps == NULL ? 0 : g_rotation_stamp_count;
+}
+
+EMSCRIPTEN_KEEPALIVE
+int get_rotation_epoch_byte_offset( void )
+{
+	return g_rotation_epoch == NULL ? 0 : (int)( (uintptr_t)g_rotation_epoch );
+}
+
+EMSCRIPTEN_KEEPALIVE
+int get_rotation_block_shift( void )
+{
+	return B2_WEED_ROTATION_BLOCK_SHIFT;
 }
 
 EMSCRIPTEN_KEEPALIVE

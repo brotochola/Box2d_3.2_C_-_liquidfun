@@ -3,6 +3,8 @@
 
 #include "state_export.h"
 
+#include "platform.h"
+
 #include <stdlib.h>
 #include <string.h>
 
@@ -12,6 +14,35 @@ static int g_capacity;
 /* WeedJS E-325: the step's moved entries by sim index (b2WeedMovedBodies), and how many it has room for. */
 static int32_t* g_moved = NULL;
 static int g_moved_capacity = 0;
+
+/* WeedJS E-327: the rotation stamps and their epoch (b2BindWeedRotationStamps), b2AtomicInt over WeedJS's int32 words. */
+static b2AtomicInt* g_rotation_stamps = NULL;
+static b2AtomicInt* g_rotation_epoch = NULL;
+static int g_rotation_stamp_count = 0;
+
+void b2BindWeedRotationStamps( int32_t* stamps, int32_t* epoch, int blockCount )
+{
+	int bound = stamps != NULL && epoch != NULL && blockCount > 0;
+	g_rotation_stamps = bound ? (b2AtomicInt*)stamps : NULL;
+	g_rotation_epoch = bound ? (b2AtomicInt*)epoch : NULL;
+	g_rotation_stamp_count = bound ? blockCount : 0;
+}
+
+/* E-327: the block of a slot whose rotation an export writes takes the epoch. Read before it is written, so the bodies of
+   a block that turn together on several workers write its word once a step, not once each. */
+static inline void b2StampRotation( int entityIndex )
+{
+	int block = entityIndex >> B2_WEED_ROTATION_BLOCK_SHIFT;
+	if ( block >= g_rotation_stamp_count )
+	{
+		return;
+	}
+	int epoch = b2AtomicLoadInt( g_rotation_epoch );
+	if ( b2AtomicLoadInt( g_rotation_stamps + block ) != epoch )
+	{
+		b2AtomicStoreInt( g_rotation_stamps + block, epoch );
+	}
+}
 
 /* WeedJS E-288: the accelerations bound for the next step (b2BindWeedAccelerations), taken once by its solver. */
 static b2WeedAccelColumns g_accel;
@@ -98,6 +129,7 @@ static void b2ExportMovedBodyState( int entityIndex, b2WorldTransform transform,
 		}
 		rotC[entityIndex] = transform.q.c;
 		rotS[entityIndex] = transform.q.s;
+		b2StampRotation( entityIndex );
 	}
 	b2ExportBodySleeping( entityIndex, 0 );
 }
@@ -217,5 +249,8 @@ void b2ExportBodyState( int entityIndex, b2WorldTransform transform, b2Vec2 line
 	{
 		g_channels[b2_weed_rot_s][entityIndex] = transform.q.s;
 	}
+	/* E-327: always, not only when the rotation changed: before a command WeedJS's logic may already have written the
+	   rotation it sets (setRotationCS), and the pose buffers still need it. */
+	b2StampRotation( entityIndex );
 	b2ExportBodySleeping( entityIndex, 0 );
 }
