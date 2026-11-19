@@ -1,13 +1,19 @@
 // SPDX-FileCopyrightText: 2023 Erin Catto
 // SPDX-License-Identifier: MIT
 
+#include "body.h"
 #include "determinism.h"
+#include "physics_world.h"
+#include "shape.h"
+#include "solver_set.h"
 #include "test_macros.h"
 
 #include "box2d/box2d.h"
 #include "box2d/types.h"
 
+#include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 #ifdef BOX2D_PROFILE
 #include <tracy/TracyC.h>
@@ -497,6 +503,182 @@ static int AwakeReorderTest( void )
 	return 0;
 }
 
+// WeedJS E-322 pool: the awake bodies in id order, with each body's local index, and every contact array but the
+// overflow in key order (the lower awake index of the contact's bodies). Counts the arrays out of order in *unsorted
+// (the body set counts as one) instead of failing when unsorted is not NULL. It reads the contacts through b2Contact,
+// b2Shape and b2Body: b2ContactSim's layout depends on BOX2D_VALIDATE, which the library has and this test does not.
+static int CheckAwakeOrder( b2WorldId worldId, int* unsorted )
+{
+	b2World* world = b2GetWorldFromId( worldId );
+	b2SolverSet* awakeSet = b2Array_Get( world->solverSets, b2_awakeSet );
+	int bodyCount = awakeSet->bodySims.count;
+	int outOfOrder = 0;
+
+	bool bodiesSorted = true;
+	for ( int i = 0; i < bodyCount; ++i )
+	{
+		int bodyId = awakeSet->bodySims.data[i].bodyId;
+		ENSURE( world->bodies.data[bodyId].localIndex == i );
+		bodiesSorted = bodiesSorted && ( i == 0 || bodyId > awakeSet->bodySims.data[i - 1].bodyId );
+	}
+	outOfOrder += bodiesSorted ? 0 : 1;
+
+	// Each awake contact's key at its place in its array: segment 0 is the awake set's non-touching contacts, 1 + c
+	// graph color c.
+	int counts[B2_GRAPH_COLOR_COUNT];
+	uint32_t* keys[B2_GRAPH_COLOR_COUNT];
+	for ( int s = 0; s < B2_GRAPH_COLOR_COUNT; ++s )
+	{
+		counts[s] = s == 0 ? awakeSet->contactSims.count : world->constraintGraph.colors[s - 1].contactSims.count;
+		keys[s] = malloc( sizeof( uint32_t ) * (size_t)( counts[s] + 1 ) );
+		for ( int i = 0; i < counts[s]; ++i )
+		{
+			keys[s][i] = UINT32_MAX;
+		}
+	}
+
+	for ( int c = 0; c < world->contacts.count; ++c )
+	{
+		b2Contact* contact = world->contacts.data + c;
+		if ( contact->setIndex != b2_awakeSet )
+		{
+			continue;
+		}
+
+		int s = contact->colorIndex == B2_NULL_INDEX ? 0 : 1 + contact->colorIndex;
+		if ( s >= B2_GRAPH_COLOR_COUNT )
+		{
+			continue;
+		}
+
+		b2Body* bodyA = world->bodies.data + world->shapes.data[contact->shapeIdA].bodyId;
+		b2Body* bodyB = world->bodies.data + world->shapes.data[contact->shapeIdB].bodyId;
+		uint32_t a = bodyA->setIndex == b2_awakeSet ? (uint32_t)bodyA->localIndex : (uint32_t)bodyCount;
+		uint32_t b = bodyB->setIndex == b2_awakeSet ? (uint32_t)bodyB->localIndex : (uint32_t)bodyCount;
+		ENSURE( 0 <= contact->localIndex && contact->localIndex < counts[s] );
+		ENSURE( keys[s][contact->localIndex] == UINT32_MAX );
+		keys[s][contact->localIndex] = a < b ? a : b;
+	}
+
+	for ( int s = 0; s < B2_GRAPH_COLOR_COUNT; ++s )
+	{
+		bool sorted = true;
+		for ( int i = 0; i < counts[s]; ++i )
+		{
+			ENSURE( keys[s][i] != UINT32_MAX );
+			sorted = sorted && ( i == 0 || keys[s][i] >= keys[s][i - 1] );
+		}
+		outOfOrder += sorted ? 0 : 1;
+		free( keys[s] );
+	}
+
+	if ( unsorted != NULL )
+	{
+		*unsorted = outOfOrder;
+	}
+	else
+	{
+		ENSURE( outOfOrder == 0 );
+	}
+
+	return 0;
+}
+
+// Every body to sleep, then the heaps woken one at a time in a scrambled order: the awake set and the colors come back
+// out of id order, as Predator's sleeping and waking leave them.
+static void ScrambleSleepyHeaps( b2BodyId* bodyIds, int bodyCount )
+{
+	for ( int i = 0; i < bodyCount; ++i )
+	{
+		b2Body_SetAwake( bodyIds[i], false );
+	}
+
+	for ( int k = 0; k < 30; ++k )
+	{
+		int heap = ( k * 17 ) % 30;
+		for ( int i = 10 * heap; i < 10 * heap + 10 && i < bodyCount; ++i )
+		{
+			b2Body_SetAwake( bodyIds[i], true );
+		}
+	}
+}
+
+// The reorder leaves the awake bodies in id order and the contact arrays in body order whether it runs at once
+// (b2World_ReorderAwakeBodies) or a contact array at a time after the bodies (b2ReorderAwakeBodySims, then
+// b2ReorderAwakeContactSims with the smallest budget). A world set to reorder every N steps reorders its bodies in the
+// step whose index is a multiple of N and goes through the contact arrays in the steps after it until none is left.
+static int AwakeReorderSpreadTest( void )
+{
+	for ( int workerCount = 0; workerCount <= 4; workerCount += 4 )
+	{
+		b2BodyId bodyIds[300];
+		b2WorldId worldId = CreateSleepyHeaps( workerCount, bodyIds, 300 );
+		b2World* world = b2GetWorldFromId( worldId );
+		float timeStep = 1.0f / 60.0f;
+		for ( int i = 0; i < 30; ++i )
+		{
+			b2World_Step( worldId, timeStep, 4 );
+		}
+
+		// All at once.
+		ScrambleSleepyHeaps( bodyIds, 300 );
+		int unsorted = 0;
+		ENSURE( CheckAwakeOrder( worldId, &unsorted ) == 0 );
+		ENSURE( unsorted > 0 );
+		b2World_ReorderAwakeBodies( worldId );
+		ENSURE( CheckAwakeOrder( worldId, NULL ) == 0 );
+
+		// The bodies, then one contact array per call.
+		b2World_Step( worldId, timeStep, 4 );
+		ScrambleSleepyHeaps( bodyIds, 300 );
+		ENSURE( CheckAwakeOrder( worldId, &unsorted ) == 0 );
+		ENSURE( unsorted > 0 );
+		b2ReorderAwakeBodySims( world );
+		int segment = 0, calls = 0;
+		while ( segment >= 0 )
+		{
+			int next = b2ReorderAwakeContactSims( world, segment, 1 );
+			ENSURE( next < 0 || next > segment );
+			segment = next;
+			calls += 1;
+		}
+		ENSURE( 1 <= calls && calls <= B2_GRAPH_COLOR_COUNT );
+		ENSURE( CheckAwakeOrder( worldId, NULL ) == 0 );
+
+		// The setting: every 10 steps the bodies, then the contact arrays (one slice here) in the next step.
+		b2World_SetAwakeReorderInterval( worldId, 10 );
+		ENSURE( world->awakeReorderSegment == -1 );
+		bool sawSlices = false;
+		for ( int i = 0; i < 40; ++i )
+		{
+			bool bodyStep = world->stepIndex % 10 == 0;
+			int segmentBefore = world->awakeReorderSegment;
+			b2World_Step( worldId, timeStep, 4 );
+			if ( bodyStep )
+			{
+				ENSURE( world->awakeReorderSegment == ( segmentBefore >= 0 ? segmentBefore : 0 ) );
+			}
+			else if ( segmentBefore >= 0 )
+			{
+				ENSURE( world->awakeReorderSegment == -1 || world->awakeReorderSegment > segmentBefore );
+				sawSlices = true;
+			}
+			else
+			{
+				ENSURE( world->awakeReorderSegment == -1 );
+			}
+		}
+		ENSURE( sawSlices );
+
+		b2World_SetAwakeReorderInterval( worldId, 0 );
+		ENSURE( world->awakeReorderSegment == -1 );
+
+		b2DestroyWorld( worldId );
+	}
+
+	return 0;
+}
+
 int DeterminismTest( void )
 {
 	RUN_SUBTEST( MultithreadingTest );
@@ -504,6 +686,7 @@ int DeterminismTest( void )
 	RUN_SUBTEST( CrossPlatformTest );
 	RUN_SUBTEST( SIMDWidthTest );
 	RUN_SUBTEST( AwakeReorderTest );
+	RUN_SUBTEST( AwakeReorderSpreadTest );
 
 	return 0;
 }

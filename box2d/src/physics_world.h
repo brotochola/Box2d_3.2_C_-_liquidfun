@@ -229,6 +229,9 @@ typedef struct b2World
 	// WeedJS E-322: the awake bodies go back in id order at the start of every step whose index is a multiple of this
 	// (b2ReorderAwakeSet). 0, the default, never.
 	int awakeReorderInterval;
+	// WeedJS E-322 pool: the contact array the next step sorts, after a step that reordered the bodies (the step spreads
+	// a reorder: b2ReorderAwakeContactSims), or -1 when none is left.
+	int awakeReorderSegment;
 } b2World;
 
 b2World* b2GetWorldFromId( b2WorldId id );

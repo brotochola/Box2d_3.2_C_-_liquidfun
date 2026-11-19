@@ -77,9 +77,22 @@ b2Body* b2RemoveBodySim( b2World* world, b2SolverSet* set, int localIndex );
 void b2TransferBody( b2World* world, b2SolverSet* targetSet, b2SolverSet* sourceSet, b2Body* body );
 void b2TransferJoint( b2World* world, b2SolverSet* targetSet, b2SolverSet* sourceSet, b2Joint* joint );
 
-// WeedJS E-322: put the awake set's bodies in body id order and each graph color's contacts in body order. Call it
-// only while no task runs: between steps, or at the start of a step before the broad-phase update. Its passes run on
-// the world's workers (b2ParallelFor), so the caller resets the task slots after it, as at the start of a step.
+// WeedJS E-322: put the awake set's bodies in body id order and each graph color's contacts in body order. Call these
+// only while no task runs: between steps, or at the start of a step before the broad-phase update. Their passes run on
+// the world's workers (b2ParallelFor), so the caller resets the task slots after them, as at the start of a step.
 void b2ReorderAwakeSet( b2World* world );
+
+// The two halves of b2ReorderAwakeSet, which a step can run apart (b2World_Step spreads a reorder over a few steps).
+// b2ReorderAwakeBodySims puts the awake bodies in id order and remaps the awake indices the contacts hold.
+// b2ReorderAwakeContactSims sorts the contact arrays from firstSegment on (0 is the awake set's non-touching contacts,
+// 1 + c is graph color c; the overflow keeps its order), as many whole arrays as fit in contactBudget contacts (at least
+// one), and returns the segment to go on from, or -1 after the last one.
+void b2ReorderAwakeBodySims( b2World* world );
+int b2ReorderAwakeContactSims( b2World* world, int firstSegment, int contactBudget );
+
+// Contacts per step that a spread reorder sorts after the step that reordered the bodies, in whole arrays (one larger
+// than this goes alone in its step). In the crowd harness (38 000 walkers, 4 workers) such a slice takes under half of
+// the bodies' step, which stays the longest step of the reorder.
+#define B2_REORDER_SLICE_CONTACTS 16384
 
 b2DeclareArray( b2SolverSet );

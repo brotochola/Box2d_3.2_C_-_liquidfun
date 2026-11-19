@@ -12,6 +12,7 @@
 #include "parallel_for.h"
 #include "physics_world.h"
 
+#include <limits.h>
 #include <string.h>
 
 void b2DestroySolverSet( b2World* world, int setIndex )
@@ -737,33 +738,40 @@ static uint64_t* b2RadixSortByKey( uint64_t* items, uint64_t* scratch, int count
 	return items;
 }
 
-// WeedJS E-322 pool: the reorder's passes run on the world's workers (b2ParallelFor), as the collide's do, so the step
-// that reorders pays the reorder's time divided by the workers instead of all of it. Every pass writes each element
-// from one worker only, and the sorts are the same stable radix sorts, so the arrays come out exactly as a serial
-// reorder leaves them. The new body sims, body states and sorted colors are gathered into new buffers of the same
-// capacity, which replace the old ones, so nothing is copied back.
+// WeedJS E-322 pool: the reorder's passes run on the world's workers (b2ParallelFor), as the collide's do, and the
+// step spreads one reorder over a few steps (b2World_Step): the bodies in the step that starts it, then the contact
+// arrays a slice per step. Every pass writes each element from one worker only, and the sorts are stable, so the
+// arrays come out exactly as a serial reorder leaves them. The new body sims, body states and sorted contact arrays are
+// gathered into new buffers of the same capacity, which replace the old ones, so nothing is copied back.
 //
-// The passes:
-// 1. bodies, in blocks: each body's key (its id) and old index, and per worker whether the ids already increase;
-// 2. (serial) the radix sort of the body keys, unless they increase;
+// The bodies (b2ReorderAwakeBodySims):
+// 1. bodies, in blocks: each awake body's old index stored by its id, and per worker whether the ids already increase;
+// 2. (serial) the ids that hold a body, in increasing order: a counting sort, since ids are unique;
 // 3. bodies, in blocks: the sims and states gathered in id order into new buffers, each body's new local index, and
 //    the table from old to new awake index;
-// 4. contacts, in jobs of B2_REORDER_JOB_SIZE: the awake indices remapped through that table, and each contact's key
-//    (its lower awake index), with per job whether the keys already increase;
-// 5. colors, one each: the radix sort of the keys of each color (and of the awake set's contacts) not in order;
-// 6. contacts, in jobs: those colors gathered in key order into new buffers, and each contact's new local index.
+// 4. contacts, in jobs of B2_REORDER_JOB_SIZE: the awake indices of every contact array remapped through that table.
+// The contacts of some arrays (b2ReorderAwakeContactSims):
+// 5. contacts, in jobs: each contact's key (its lower awake index), and per job whether the keys already increase;
+// 6. arrays, one each: the radix sort of the keys of each array not in order;
+// 7. contacts, in jobs: those arrays gathered in key order into new buffers, and each contact's new local index.
 
-// Contacts per job of the contact passes: small enough that a few hundred thousand contacts split into many jobs for
-// the workers to share, large enough that a job's own bookkeeping does not show.
+// Contacts per job of the contact passes: small enough that a color splits into jobs for the workers to share, large
+// enough that a job's own bookkeeping does not show.
 #define B2_REORDER_JOB_SIZE 1024
 
 // Bodies per block, at least, in the body passes.
 #define B2_REORDER_BODY_BLOCK 512
 
-// One contact array the reorder walks: the awake set's non-touching contacts or one graph color's.
+// The contact arrays that hold awake body indices: the awake set's non-touching contacts (segment 0), then each graph
+// color (segment 1 + color), the overflow last. The overflow is solved serially, so it keeps its order: it is never
+// sorted, only remapped.
+#define B2_REORDER_SEGMENT_COUNT ( B2_GRAPH_COLOR_COUNT + 1 )
+#define B2_REORDER_SORTED_SEGMENT_COUNT ( B2_REORDER_SEGMENT_COUNT - 1 )
+
+// One contact array the reorder walks.
 typedef struct b2ReorderSegment
 {
-	b2Array( b2ContactSim )* array;
+	b2Array( b2ContactSim ) * array;
 	b2ContactSim* sims;
 	// The array's new buffer while it is sorted, else NULL.
 	b2ContactSim* newSims;
@@ -773,8 +781,6 @@ typedef struct b2ReorderSegment
 	int base;
 	int count;
 	uint32_t maxKey;
-	// False for the overflow color: solved serially, it keeps its order (its awake indices are still remapped).
-	bool sortable;
 } b2ReorderSegment;
 
 // A range of one segment's contacts, and what the key pass found in it.
@@ -797,35 +803,84 @@ typedef struct b2ReorderContext
 	b2BodyState* states;
 	b2BodySim* newSims;
 	b2BodyState* newStates;
+	// By body id: the body's awake index + 1, 0 when it is not awake.
+	int* slots;
+	// The awake bodies in id order: the id in the upper 32 bits, the old awake index in the lower ones.
 	const uint64_t* bodyOrder;
 	int* newIndices;
 	int bodyCount;
-	bool remap;
 
 	// Pass 1, per worker: the largest body id seen, and whether the ids seen increase.
 	uint32_t workerMaxId[B2_MAX_WORKERS];
 	bool workerInOrder[B2_MAX_WORKERS];
 
-	b2ReorderSegment segments[B2_GRAPH_COLOR_COUNT + 1];
-	int segmentCount;
-	int sortSegments[B2_GRAPH_COLOR_COUNT + 1];
+	b2ReorderSegment segments[B2_REORDER_SEGMENT_COUNT];
+	int sortSegments[B2_REORDER_SEGMENT_COUNT];
 	int sortSegmentCount;
 
 	b2ReorderJob* jobs;
 	int jobCount;
 
-	// One item per body (passes 1 to 3), then one per contact (passes 4 to 6): the key in the upper 32 bits, the old
-	// index in the lower ones.
+	// One item per contact of the segments sorted: the key in the upper 32 bits, the old index in the lower ones.
 	uint64_t* items;
 	uint64_t* itemScratch;
 } b2ReorderContext;
 
+static b2Array( b2ContactSim ) * b2GetReorderSegmentArray( b2World* world, int segmentIndex )
+{
+	if ( segmentIndex == 0 )
+	{
+		b2SolverSet* awakeSet = b2Array_Get( world->solverSets, b2_awakeSet );
+		return &awakeSet->contactSims;
+	}
+
+	return &world->constraintGraph.colors[segmentIndex - 1].contactSims;
+}
+
+// The segments [firstSegment, endSegment) as they are now, their items one after the other. Returns their contacts.
+static int b2SetUpReorderSegments( b2ReorderContext* reorder, int firstSegment, int endSegment, int* jobCapacity )
+{
+	int contactCount = 0;
+	*jobCapacity = 0;
+	for ( int s = firstSegment; s < endSegment; ++s )
+	{
+		b2ReorderSegment* segment = reorder->segments + s;
+		segment->array = b2GetReorderSegmentArray( reorder->world, s );
+		segment->sims = segment->array->data;
+		segment->base = contactCount;
+		segment->count = segment->array->count;
+		contactCount += segment->count;
+		*jobCapacity += ( segment->count + B2_REORDER_JOB_SIZE - 1 ) / B2_REORDER_JOB_SIZE;
+	}
+	return contactCount;
+}
+
+// The jobs over the segments [firstSegment, endSegment), in segment order.
+static void b2BuildReorderJobs( b2ReorderContext* reorder, int firstSegment, int endSegment )
+{
+	int jobCount = 0;
+	for ( int s = firstSegment; s < endSegment; ++s )
+	{
+		b2ReorderSegment* segment = reorder->segments + s;
+		for ( int start = 0; start < segment->count; start += B2_REORDER_JOB_SIZE )
+		{
+			b2ReorderJob* job = reorder->jobs + jobCount;
+			job->segment = s;
+			job->start = start;
+			job->end = b2MinInt( start + B2_REORDER_JOB_SIZE, segment->count );
+			job->sorted = true;
+			jobCount += 1;
+		}
+	}
+	reorder->jobCount = jobCount;
+}
+
 // Pass 1.
-static void b2ReorderBodyKeysTask( int startIndex, int endIndex, int workerIndex, void* context )
+static void b2ReorderBodySlotsTask( int startIndex, int endIndex, int workerIndex, void* context )
 {
 	b2ReorderContext* reorder = context;
 	const b2BodySim* sims = reorder->sims;
-	uint64_t* items = reorder->items;
+	int* slots = reorder->slots;
 
 	uint32_t maxId = reorder->workerMaxId[workerIndex];
 	bool inOrder = reorder->workerInOrder[workerIndex];
@@ -836,7 +891,7 @@ static void b2ReorderBodyKeysTask( int startIndex, int endIndex, int workerIndex
 		inOrder = inOrder && ( i == 0 || id > previousId );
 		previousId = id;
 		maxId = id > maxId ? id : maxId;
-		items[i] = ( (uint64_t)id << 32 ) | (uint32_t)i;
+		slots[id] = i + 1;
 	}
 
 	reorder->workerMaxId[workerIndex] = maxId;
@@ -868,60 +923,54 @@ static void b2ReorderBodiesTask( int startIndex, int endIndex, int workerIndex, 
 }
 
 // Pass 4.
-static void b2ReorderContactKeysTask( int startIndex, int endIndex, int workerIndex, void* context )
+static void b2ReorderRemapTask( int startIndex, int endIndex, int workerIndex, void* context )
 {
 	B2_UNUSED( workerIndex );
 	b2ReorderContext* reorder = context;
 	const int* newIndices = reorder->newIndices;
-	bool remap = reorder->remap;
+
+	for ( int j = startIndex; j < endIndex; ++j )
+	{
+		b2ReorderJob* job = reorder->jobs + j;
+		b2ContactSim* contactSims = reorder->segments[job->segment].sims;
+		for ( int i = job->start; i < job->end; ++i )
+		{
+			b2ContactSim* contactSim = contactSims + i;
+			if ( contactSim->encodedBodySimA >= 0 )
+			{
+				contactSim->encodedBodySimA = newIndices[contactSim->encodedBodySimA];
+			}
+			if ( contactSim->encodedBodySimB >= 0 )
+			{
+				contactSim->encodedBodySimB = newIndices[contactSim->encodedBodySimB];
+			}
+		}
+	}
+}
+
+// Pass 5.
+static void b2ReorderContactKeysTask( int startIndex, int endIndex, int workerIndex, void* context )
+{
+	B2_UNUSED( workerIndex );
+	b2ReorderContext* reorder = context;
 	uint32_t awakeBodyCount = (uint32_t)reorder->bodyCount;
 
 	for ( int j = startIndex; j < endIndex; ++j )
 	{
 		b2ReorderJob* job = reorder->jobs + j;
 		b2ReorderSegment* segment = reorder->segments + job->segment;
-		b2ContactSim* contactSims = segment->sims;
-
-		if ( segment->sortable == false )
-		{
-			for ( int i = job->start; i < job->end; ++i )
-			{
-				b2ContactSim* contactSim = contactSims + i;
-				if ( contactSim->encodedBodySimA >= 0 )
-				{
-					contactSim->encodedBodySimA = newIndices[contactSim->encodedBodySimA];
-				}
-				if ( contactSim->encodedBodySimB >= 0 )
-				{
-					contactSim->encodedBodySimB = newIndices[contactSim->encodedBodySimB];
-				}
-			}
-			continue;
-		}
-
+		const b2ContactSim* contactSims = segment->sims;
 		uint64_t* items = reorder->items + segment->base;
+
 		uint32_t maxKey = 0;
 		uint32_t previousKey = 0;
 		bool sorted = true;
 		for ( int i = job->start; i < job->end; ++i )
 		{
-			b2ContactSim* contactSim = contactSims + i;
-			if ( remap )
-			{
-				if ( contactSim->encodedBodySimA >= 0 )
-				{
-					contactSim->encodedBodySimA = newIndices[contactSim->encodedBodySimA];
-				}
-				if ( contactSim->encodedBodySimB >= 0 )
-				{
-					contactSim->encodedBodySimB = newIndices[contactSim->encodedBodySimB];
-				}
-			}
-
 			// A negative encoded index (static or not awake) reads as a large unsigned value, so the minimum is the
 			// awake index when there is one. A contact without an awake body sorts last.
-			uint32_t a = (uint32_t)contactSim->encodedBodySimA;
-			uint32_t b = (uint32_t)contactSim->encodedBodySimB;
+			uint32_t a = (uint32_t)contactSims[i].encodedBodySimA;
+			uint32_t b = (uint32_t)contactSims[i].encodedBodySimB;
 			uint32_t key = a < b ? a : b;
 			key = key < awakeBodyCount ? key : awakeBodyCount;
 			sorted = sorted && key >= previousKey;
@@ -937,7 +986,7 @@ static void b2ReorderContactKeysTask( int startIndex, int endIndex, int workerIn
 	}
 }
 
-// Pass 5.
+// Pass 6.
 static void b2ReorderSortTask( int startIndex, int endIndex, int workerIndex, void* context )
 {
 	B2_UNUSED( workerIndex );
@@ -950,7 +999,7 @@ static void b2ReorderSortTask( int startIndex, int endIndex, int workerIndex, vo
 	}
 }
 
-// Pass 6.
+// Pass 7.
 static void b2ReorderContactsTask( int startIndex, int endIndex, int workerIndex, void* context )
 {
 	B2_UNUSED( workerIndex );
@@ -981,7 +1030,7 @@ static void b2ReorderContactsTask( int startIndex, int endIndex, int workerIndex
 	}
 }
 
-void b2ReorderAwakeSet( b2World* world )
+void b2ReorderAwakeBodySims( b2World* world )
 {
 	b2SolverSet* awakeSet = b2Array_Get( world->solverSets, b2_awakeSet );
 	int bodyCount = awakeSet->bodySims.count;
@@ -998,38 +1047,17 @@ void b2ReorderAwakeSet( b2World* world )
 	reorder->states = awakeSet->bodyStates.data;
 	reorder->bodyCount = bodyCount;
 
-	// The contact arrays that hold awake body indices: the awake set's non-touching contacts and every graph color,
-	// the overflow last. Sleeping and disabled sets hold none.
-	b2GraphColor* colors = world->constraintGraph.colors;
-	int contactCount = 0;
-	int jobCapacity = 0;
-	for ( int s = 0; s < B2_GRAPH_COLOR_COUNT + 1; ++s )
-	{
-		b2Array( b2ContactSim )* array = s == 0 ? &awakeSet->contactSims : &colors[s - 1].contactSims;
-		b2ReorderSegment* segment = reorder->segments + s;
-		segment->array = array;
-		segment->sims = array->data;
-		segment->base = contactCount;
-		segment->count = array->count;
-		segment->sortable = s - 1 != B2_OVERFLOW_INDEX;
-		contactCount += array->count;
-		jobCapacity += ( array->count + B2_REORDER_JOB_SIZE - 1 ) / B2_REORDER_JOB_SIZE;
-	}
-	reorder->segmentCount = B2_GRAPH_COLOR_COUNT + 1;
-
 	b2Stack* stack = &world->stack;
-	int itemCount = b2MaxInt( bodyCount, contactCount );
-	reorder->newIndices = b2StackAlloc( stack, bodyCount * (int)sizeof( int ), "reorder indices" );
-	reorder->items = b2StackAlloc( stack, itemCount * (int)sizeof( uint64_t ), "reorder items" );
-	reorder->itemScratch = b2StackAlloc( stack, itemCount * (int)sizeof( uint64_t ), "reorder item scratch" );
-	reorder->jobs = b2StackAlloc( stack, b2MaxInt( 1, jobCapacity ) * (int)sizeof( b2ReorderJob ), "reorder jobs" );
+	int idCount = world->bodies.count;
+	reorder->slots = b2StackAlloc( stack, idCount * (int)sizeof( int ), "reorder slots" );
+	memset( reorder->slots, 0, idCount * sizeof( int ) );
 
-	// Passes 1 to 3: the bodies in id order. Ids are unique, so the order is the identity exactly when they increase.
+	// Pass 1. Ids are unique, so the order is the identity exactly when they increase.
 	for ( int w = 0; w < B2_MAX_WORKERS; ++w )
 	{
 		reorder->workerInOrder[w] = true;
 	}
-	b2ParallelFor( world, b2ReorderBodyKeysTask, bodyCount, B2_REORDER_BODY_BLOCK, reorder );
+	b2ParallelFor( world, b2ReorderBodySlotsTask, bodyCount, B2_REORDER_BODY_BLOCK, reorder );
 
 	uint32_t maxId = 0;
 	bool inOrder = true;
@@ -1039,92 +1067,150 @@ void b2ReorderAwakeSet( b2World* world )
 		inOrder = inOrder && reorder->workerInOrder[w];
 	}
 
-	if ( inOrder == false )
+	if ( inOrder )
 	{
-		reorder->bodyOrder = b2RadixSortByKey( reorder->items, reorder->itemScratch, bodyCount, maxId );
-		reorder->newSims = b2Alloc( awakeSet->bodySims.capacity * sizeof( b2BodySim ) );
-		reorder->newStates = b2Alloc( awakeSet->bodyStates.capacity * sizeof( b2BodyState ) );
-		b2ParallelFor( world, b2ReorderBodiesTask, bodyCount, B2_REORDER_BODY_BLOCK, reorder );
-
-		b2Free( awakeSet->bodySims.data, awakeSet->bodySims.capacity * sizeof( b2BodySim ) );
-		b2Free( awakeSet->bodyStates.data, awakeSet->bodyStates.capacity * sizeof( b2BodyState ) );
-		awakeSet->bodySims.data = reorder->newSims;
-		awakeSet->bodyStates.data = reorder->newStates;
-		reorder->remap = true;
+		b2StackFree( stack, reorder->slots );
+		return;
 	}
 
-	// Pass 4: the jobs over every segment that has work: a key for each sortable one, the remap for all of them when
-	// the bodies moved.
-	int jobCount = 0;
-	for ( int s = 0; s < reorder->segmentCount; ++s )
+	// Pass 2. Every id up to the largest one is visited, and until then fewer than bodyCount items are written, so the
+	// unconditional write stays in the array.
+	uint64_t* order = b2StackAlloc( stack, bodyCount * (int)sizeof( uint64_t ), "reorder order" );
+	const int* slots = reorder->slots;
+	int orderCount = 0;
+	for ( uint32_t id = 0; id <= maxId; ++id )
 	{
-		b2ReorderSegment* segment = reorder->segments + s;
-		if ( segment->sortable == false && reorder->remap == false )
-		{
-			continue;
-		}
-
-		for ( int start = 0; start < segment->count; start += B2_REORDER_JOB_SIZE )
-		{
-			b2ReorderJob* job = reorder->jobs + jobCount;
-			job->segment = s;
-			job->start = start;
-			job->end = b2MinInt( start + B2_REORDER_JOB_SIZE, segment->count );
-			job->sorted = true;
-			jobCount += 1;
-		}
+		int slot = slots[id];
+		order[orderCount] = ( (uint64_t)id << 32 ) | (uint32_t)( slot - 1 );
+		orderCount += slot != 0 ? 1 : 0;
 	}
-	reorder->jobCount = jobCount;
-	b2ParallelFor( world, b2ReorderContactKeysTask, jobCount, 1, reorder );
+	B2_ASSERT( orderCount == bodyCount );
+	reorder->bodyOrder = order;
 
-	// Which segments are out of order: a job's keys, or two neighbouring jobs of the same segment.
-	bool segmentSorted[B2_GRAPH_COLOR_COUNT + 1];
-	for ( int s = 0; s < reorder->segmentCount; ++s )
-	{
-		segmentSorted[s] = true;
-	}
-	for ( int j = 0; j < jobCount; ++j )
-	{
-		b2ReorderJob* job = reorder->jobs + j;
-		b2ReorderSegment* segment = reorder->segments + job->segment;
-		bool afterNeighbour = j > 0 && reorder->jobs[j - 1].segment == job->segment;
-		bool sorted = job->sorted && ( afterNeighbour == false || reorder->jobs[j - 1].lastKey <= job->firstKey );
-		segmentSorted[job->segment] = segmentSorted[job->segment] && sorted;
-		segment->maxKey = job->maxKey > segment->maxKey ? job->maxKey : segment->maxKey;
-	}
+	// Pass 3.
+	reorder->newIndices = b2StackAlloc( stack, bodyCount * (int)sizeof( int ), "reorder indices" );
+	reorder->newSims = b2Alloc( awakeSet->bodySims.capacity * sizeof( b2BodySim ) );
+	reorder->newStates = b2Alloc( awakeSet->bodyStates.capacity * sizeof( b2BodyState ) );
+	b2ParallelFor( world, b2ReorderBodiesTask, bodyCount, B2_REORDER_BODY_BLOCK, reorder );
 
-	// Passes 5 and 6: the contacts of each segment out of order, in key order. The sort is stable, so contacts with
-	// the same key keep their order.
-	for ( int s = 0; s < reorder->segmentCount; ++s )
-	{
-		b2ReorderSegment* segment = reorder->segments + s;
-		if ( segment->sortable && segment->count >= 2 && segmentSorted[s] == false )
-		{
-			segment->newSims = b2Alloc( segment->array->capacity * sizeof( b2ContactSim ) );
-			reorder->sortSegments[reorder->sortSegmentCount] = s;
-			reorder->sortSegmentCount += 1;
-		}
-	}
+	b2Free( awakeSet->bodySims.data, awakeSet->bodySims.capacity * sizeof( b2BodySim ) );
+	b2Free( awakeSet->bodyStates.data, awakeSet->bodyStates.capacity * sizeof( b2BodyState ) );
+	awakeSet->bodySims.data = reorder->newSims;
+	awakeSet->bodyStates.data = reorder->newStates;
 
-	if ( reorder->sortSegmentCount > 0 )
-	{
-		b2ParallelFor( world, b2ReorderSortTask, reorder->sortSegmentCount, 1, reorder );
-		b2ParallelFor( world, b2ReorderContactsTask, jobCount, 1, reorder );
-
-		for ( int k = 0; k < reorder->sortSegmentCount; ++k )
-		{
-			b2ReorderSegment* segment = reorder->segments + reorder->sortSegments[k];
-			b2Array( b2ContactSim )* array = segment->array;
-			b2Free( array->data, array->capacity * sizeof( b2ContactSim ) );
-			array->data = segment->newSims;
-		}
-	}
+	// Pass 4: every contact array, the overflow included. Sleeping and disabled sets hold no awake index.
+	int jobCapacity;
+	b2SetUpReorderSegments( reorder, 0, B2_REORDER_SEGMENT_COUNT, &jobCapacity );
+	reorder->jobs = b2StackAlloc( stack, b2MaxInt( 1, jobCapacity ) * (int)sizeof( b2ReorderJob ), "reorder jobs" );
+	b2BuildReorderJobs( reorder, 0, B2_REORDER_SEGMENT_COUNT );
+	b2ParallelFor( world, b2ReorderRemapTask, reorder->jobCount, 1, reorder );
 
 	b2StackFree( stack, reorder->jobs );
-	b2StackFree( stack, reorder->itemScratch );
-	b2StackFree( stack, reorder->items );
 	b2StackFree( stack, reorder->newIndices );
+	b2StackFree( stack, order );
+	b2StackFree( stack, reorder->slots );
 
 	b2ValidateSolverSets( world );
 	b2ValidateContacts( world );
+}
+
+int b2ReorderAwakeContactSims( b2World* world, int firstSegment, int contactBudget )
+{
+	B2_ASSERT( 0 <= firstSegment && firstSegment < B2_REORDER_SORTED_SEGMENT_COUNT );
+	b2SolverSet* awakeSet = b2Array_Get( world->solverSets, b2_awakeSet );
+
+	b2ReorderContext context = { 0 };
+	b2ReorderContext* reorder = &context;
+	reorder->world = world;
+	reorder->bodyCount = awakeSet->bodySims.count;
+
+	// The segments from firstSegment on that fit in contactBudget contacts together, at least one.
+	int endSegment = firstSegment;
+	int budgetUsed = 0;
+	while ( endSegment < B2_REORDER_SORTED_SEGMENT_COUNT )
+	{
+		int count = b2GetReorderSegmentArray( world, endSegment )->count;
+		if ( endSegment > firstSegment && count > contactBudget - budgetUsed )
+		{
+			break;
+		}
+		budgetUsed += count;
+		endSegment += 1;
+	}
+
+	int jobCapacity;
+	int contactCount = b2SetUpReorderSegments( reorder, firstSegment, endSegment, &jobCapacity );
+	if ( contactCount > 0 )
+	{
+		b2Stack* stack = &world->stack;
+		reorder->items = b2StackAlloc( stack, contactCount * (int)sizeof( uint64_t ), "reorder items" );
+		reorder->itemScratch = b2StackAlloc( stack, contactCount * (int)sizeof( uint64_t ), "reorder item scratch" );
+		reorder->jobs = b2StackAlloc( stack, jobCapacity * (int)sizeof( b2ReorderJob ), "reorder jobs" );
+
+		// Pass 5.
+		b2BuildReorderJobs( reorder, firstSegment, endSegment );
+		b2ParallelFor( world, b2ReorderContactKeysTask, reorder->jobCount, 1, reorder );
+
+		// The segments out of order: a job's keys, or two neighbouring jobs of the same segment.
+		bool segmentSorted[B2_REORDER_SEGMENT_COUNT];
+		for ( int s = firstSegment; s < endSegment; ++s )
+		{
+			segmentSorted[s] = true;
+		}
+		for ( int j = 0; j < reorder->jobCount; ++j )
+		{
+			b2ReorderJob* job = reorder->jobs + j;
+			b2ReorderSegment* segment = reorder->segments + job->segment;
+			bool afterNeighbour = j > 0 && reorder->jobs[j - 1].segment == job->segment;
+			bool sorted = job->sorted && ( afterNeighbour == false || reorder->jobs[j - 1].lastKey <= job->firstKey );
+			segmentSorted[job->segment] = segmentSorted[job->segment] && sorted;
+			segment->maxKey = job->maxKey > segment->maxKey ? job->maxKey : segment->maxKey;
+		}
+
+		for ( int s = firstSegment; s < endSegment; ++s )
+		{
+			b2ReorderSegment* segment = reorder->segments + s;
+			if ( segment->count >= 2 && segmentSorted[s] == false )
+			{
+				segment->newSims = b2Alloc( segment->array->capacity * sizeof( b2ContactSim ) );
+				reorder->sortSegments[reorder->sortSegmentCount] = s;
+				reorder->sortSegmentCount += 1;
+			}
+		}
+
+		// Passes 6 and 7. The sort is stable, so contacts with the same key keep their order.
+		if ( reorder->sortSegmentCount > 0 )
+		{
+			b2ParallelFor( world, b2ReorderSortTask, reorder->sortSegmentCount, 1, reorder );
+			b2ParallelFor( world, b2ReorderContactsTask, reorder->jobCount, 1, reorder );
+
+			for ( int k = 0; k < reorder->sortSegmentCount; ++k )
+			{
+				b2ReorderSegment* segment = reorder->segments + reorder->sortSegments[k];
+				b2Free( segment->array->data, segment->array->capacity * sizeof( b2ContactSim ) );
+				segment->array->data = segment->newSims;
+			}
+		}
+
+		b2StackFree( stack, reorder->jobs );
+		b2StackFree( stack, reorder->itemScratch );
+		b2StackFree( stack, reorder->items );
+	}
+
+	b2ValidateSolverSets( world );
+	b2ValidateContacts( world );
+
+	return endSegment < B2_REORDER_SORTED_SEGMENT_COUNT ? endSegment : -1;
+}
+
+void b2ReorderAwakeSet( b2World* world )
+{
+	b2SolverSet* awakeSet = b2Array_Get( world->solverSets, b2_awakeSet );
+	if ( awakeSet->bodySims.count < 2 )
+	{
+		return;
+	}
+
+	b2ReorderAwakeBodySims( world );
+	b2ReorderAwakeContactSims( world, 0, INT_MAX );
 }

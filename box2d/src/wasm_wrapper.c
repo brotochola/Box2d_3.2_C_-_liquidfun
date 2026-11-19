@@ -1162,8 +1162,9 @@ void world_set_step_spin( uint32_t worldPacked, int enable )
 	b2World_SetStepSpin( unpack_world_id( worldPacked ), enable != 0 );
 }
 
-/* WeedJS E-322: the awake bodies back in id order, and the contacts in body order, at the start of every `steps` world
-   steps (0, the default, never). Results are bit for bit the same; the moved list comes in id order after each one. */
+/* WeedJS E-322: the awake bodies back in id order at the start of every `steps` world steps (0, the default, never), and
+   the contacts in body order a slice per step in the steps after it. Results are bit for bit the same; the moved list
+   comes in id order after each body reorder. */
 EMSCRIPTEN_KEEPALIVE
 void world_set_awake_reorder_interval( uint32_t worldPacked, int steps )
 {

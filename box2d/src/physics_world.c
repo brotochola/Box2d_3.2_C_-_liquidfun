@@ -280,6 +280,7 @@ b2WorldId b2CreateWorld( const b2WorldDef* def )
 	world->enableContinuous = def->enableContinuous;
 	world->stepSpin = true;
 	world->awakeReorderInterval = 0;
+	world->awakeReorderSegment = -1;
 	world->simdWidth = b2GetSIMDWidth();
 	world->userTreeTask = NULL;
 	world->userData = def->userData;
@@ -941,14 +942,32 @@ void b2World_Step( b2WorldId worldId, float timeStep, int subStepCount )
 	}
 
 	// WeedJS E-322: the awake bodies in id order every awakeReorderInterval steps, before any other task starts (the
-	// broad-phase update below starts the tree rebuild). It changes no result (b2ReorderAwakeSet). Its passes run on
-	// the step's workers and have all finished when it returns, so the step's own tasks take the task slots from the
-	// first one again, as at the start of the step.
-	if ( world->awakeReorderInterval > 0 && timeStep > 0.0f &&
-		 world->stepIndex % (uint64_t)world->awakeReorderInterval == 0 )
+	// broad-phase update below starts the tree rebuild). It changes no result (b2ReorderAwakeSet). The step that starts
+	// a reorder puts the bodies in order, and the steps after it sort the contact arrays a slice each
+	// (B2_REORDER_SLICE_CONTACTS), so no single step pays the whole reorder; every 1 step does it all at once. Its passes
+	// run on the step's workers and have all finished when it returns, so the step's own tasks take the task slots from
+	// the first one again, as at the start of the step.
+	bool reorderBodies = world->awakeReorderInterval > 0 && timeStep > 0.0f &&
+						 world->stepIndex % (uint64_t)world->awakeReorderInterval == 0;
+	if ( reorderBodies || ( world->awakeReorderSegment >= 0 && timeStep > 0.0f ) )
 	{
 		uint64_t reorderTicks = b2GetTicks();
-		b2ReorderAwakeSet( world );
+		if ( reorderBodies && world->awakeReorderInterval == 1 )
+		{
+			b2ReorderAwakeSet( world );
+			world->awakeReorderSegment = -1;
+		}
+		else if ( reorderBodies )
+		{
+			b2ReorderAwakeBodySims( world );
+			// A cycle shorter than its slices goes on where it was, so every array still gets its turn.
+			world->awakeReorderSegment = world->awakeReorderSegment >= 0 ? world->awakeReorderSegment : 0;
+		}
+		else
+		{
+			world->awakeReorderSegment =
+				b2ReorderAwakeContactSims( world, world->awakeReorderSegment, B2_REORDER_SLICE_CONTACTS );
+		}
 		world->taskCount = 0;
 		if ( world->scheduler != NULL )
 		{
@@ -2135,6 +2154,10 @@ void b2World_SetAwakeReorderInterval( b2WorldId worldId, int stepCount )
 {
 	b2World* world = b2GetWorldFromId( worldId );
 	world->awakeReorderInterval = b2MaxInt( 0, stepCount );
+	if ( world->awakeReorderInterval == 0 )
+	{
+		world->awakeReorderSegment = -1;
+	}
 }
 
 void b2World_SetWorkerCount( b2WorldId worldId, int count )
