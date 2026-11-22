@@ -60,20 +60,20 @@ typedef struct b2Scheduler
 #endif
 	// WeedJS E-298: 1 while a world step runs: a worker with nothing to do spins instead of sleeping.
 	b2AtomicInt stepping;
+
+	// WeedJS E-493: the tasks enqueued and not yet claimed. The spinning workers poll this one word instead of every
+	// task's status (12-byte slots, about five a cache line, up to B2_MAX_TASKS), on a cache line of its own so the
+	// enqueue's other writes and the tasks' status changes do not move it.
+	char pendingPadBefore[64];
+	b2AtomicInt pendingCount;
+	char pendingPadAfter[64 - sizeof( b2AtomicInt )];
 } b2Scheduler;
 
+// E-493: true while a task is enqueued and unclaimed. The enqueue counts a task before it publishes it as pending, so a
+// worker that reads 0 here and goes to sleep is woken by that enqueue's semaphore signal, as before.
 static bool b2SchedulerHasPending( b2Scheduler* scheduler )
 {
-	int taskCount = b2AtomicLoadInt( &scheduler->nextSlot );
-	for ( int t = 0; t < taskCount; ++t )
-	{
-		if ( b2AtomicLoadInt( &scheduler->tasks[t].status ) == b2_schedulerPending )
-		{
-			return true;
-		}
-	}
-
-	return false;
+	return b2AtomicLoadInt( &scheduler->pendingCount ) > 0;
 }
 
 #if defined( __EMSCRIPTEN__ )
@@ -172,6 +172,12 @@ static bool b2SchedulerTakeSleeper( b2Scheduler* scheduler )
 // Returns true if work was performed, false otherwise.
 static bool b2SchedulerExecuteOne( b2Scheduler* scheduler )
 {
+	// E-493: nothing pending, nothing to scan (the main thread calls this in a loop while it waits on a task).
+	if ( b2AtomicLoadInt( &scheduler->pendingCount ) <= 0 )
+	{
+		return false;
+	}
+
 	int taskCount = b2AtomicLoadInt( &scheduler->nextSlot );
 	for ( int t = 0; t < taskCount; ++t )
 	{
@@ -185,6 +191,9 @@ static bool b2SchedulerExecuteOne( b2Scheduler* scheduler )
 		{
 			continue;
 		}
+
+		// E-493: claimed, no longer pending.
+		b2AtomicFetchAddInt( &scheduler->pendingCount, -1 );
 
 		task->callback( task->taskContext );
 
@@ -254,6 +263,7 @@ b2Scheduler* b2CreateScheduler( int workerCount )
 	b2AtomicStoreInt( &scheduler->shutdown, 0 );
 	b2AtomicStoreInt( &scheduler->nextSlot, 0 );
 	b2AtomicStoreInt( &scheduler->stepping, 0 );
+	b2AtomicStoreInt( &scheduler->pendingCount, 0 );
 #if defined( __EMSCRIPTEN__ )
 	b2AtomicStoreInt( &scheduler->spinTurns, 0 );
 	b2AtomicStoreInt( &scheduler->spinCount, 0 );
@@ -296,6 +306,8 @@ void b2DestroyScheduler( b2Scheduler* scheduler )
 
 void b2ResetScheduler( b2Scheduler* scheduler )
 {
+	// E-493: every task of the step was claimed (and finished) before the reset.
+	B2_ASSERT( b2AtomicLoadInt( &scheduler->pendingCount ) == 0 );
 	b2AtomicStoreInt( &scheduler->nextSlot, 0 );
 }
 
@@ -314,6 +326,9 @@ void* b2SchedulerEnqueueTask( b2TaskCallback* task, void* taskContext, void* use
 	b2SchedulerTask* schedulerTask = scheduler->tasks + slot;
 	schedulerTask->callback = task;
 	schedulerTask->taskContext = taskContext;
+
+	// E-493: counted before it is published, so a worker that saw no pending task is woken below.
+	b2AtomicFetchAddInt( &scheduler->pendingCount, 1 );
 
 	// Memory fence: status must be published after callback and context are written
 	b2AtomicStoreInt( &schedulerTask->status, b2_schedulerPending );
