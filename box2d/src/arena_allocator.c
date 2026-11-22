@@ -97,6 +97,11 @@ int b2GetStackCapacity( b2Stack* alloc )
 	return alloc->capacity;
 }
 
+int b2GetStackRoom( b2Stack* alloc )
+{
+	return alloc->capacity - alloc->index;
+}
+
 int b2GetStackAllocation( b2Stack* alloc )
 {
 	return alloc->allocation;

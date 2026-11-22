@@ -745,7 +745,10 @@ static uint64_t* b2RadixSortByKey( uint64_t* items, uint64_t* scratch, int count
 // step spreads one reorder over a few steps (b2World_Step): the bodies in the step that starts it, then the contact
 // arrays a slice per step. Every pass writes each element from one worker only, and the sorts are stable, so the
 // arrays come out exactly as a serial reorder leaves them. The new body sims, body states and sorted contact arrays are
-// gathered into new buffers of the same capacity, which replace the old ones, so nothing is copied back.
+// gathered into the step's stack and copied back in a parallel pass (WeedJS N-313): the reorder runs before any other
+// task of the step uses the stack, which the solver sized. Gathering into new buffers that replaced the old ones left
+// the heap's break 20 to 70 MB higher (the freed buffers stayed in the heap). An array the stack has no room for still
+// goes to a new buffer, as before, rather than growing the stack.
 //
 // The bodies (b2ReorderAwakeBodySims):
 // 1. bodies, in blocks: each awake body's old index stored by its id, and per worker whether the ids already increase;
@@ -778,6 +781,8 @@ typedef struct b2ReorderSegment
 	b2ContactSim* sims;
 	// The array's new buffer while it is sorted, else NULL.
 	b2ContactSim* newSims;
+	// N-313: newSims is in the step's stack (count items), copied back into sims; else it replaces the array's buffer.
+	bool newInStack;
 	// The sorted items (in items or itemScratch) while it is sorted.
 	uint64_t* order;
 	// This segment's first item in items and itemScratch.
@@ -806,6 +811,8 @@ typedef struct b2ReorderContext
 	b2BodyState* states;
 	b2BodySim* newSims;
 	b2BodyState* newStates;
+	// N-313: newSims and newStates are in the step's stack, copied back into sims and states.
+	bool bodiesInStack;
 	// By body id: the body's awake index + 1, 0 when it is not awake.
 	int* slots;
 	// The awake bodies in id order: the id in the upper 32 bits, the old awake index in the lower ones.
@@ -925,6 +932,16 @@ static void b2ReorderBodiesTask( int startIndex, int endIndex, int workerIndex, 
 	}
 }
 
+// Pass 3, N-313: the gathered sims and states copied back into the awake set's arrays.
+static void b2ReorderBodiesCopyTask( int startIndex, int endIndex, int workerIndex, void* context )
+{
+	B2_UNUSED( workerIndex );
+	b2ReorderContext* reorder = context;
+	int count = endIndex - startIndex;
+	memcpy( reorder->sims + startIndex, reorder->newSims + startIndex, count * sizeof( b2BodySim ) );
+	memcpy( reorder->states + startIndex, reorder->newStates + startIndex, count * sizeof( b2BodyState ) );
+}
+
 // Pass 4.
 static void b2ReorderRemapTask( int startIndex, int endIndex, int workerIndex, void* context )
 {
@@ -999,6 +1016,23 @@ static void b2ReorderSortTask( int startIndex, int endIndex, int workerIndex, vo
 		b2ReorderSegment* segment = reorder->segments + reorder->sortSegments[k];
 		segment->order = b2RadixSortByKey( reorder->items + segment->base, reorder->itemScratch + segment->base,
 										   segment->count, segment->maxKey );
+	}
+}
+
+// Pass 7, N-313: the gathered contacts copied back, job by job, into the arrays whose new buffer is in the stack.
+static void b2ReorderContactsCopyTask( int startIndex, int endIndex, int workerIndex, void* context )
+{
+	B2_UNUSED( workerIndex );
+	b2ReorderContext* reorder = context;
+	for ( int j = startIndex; j < endIndex; ++j )
+	{
+		b2ReorderJob* job = reorder->jobs + j;
+		b2ReorderSegment* segment = reorder->segments + job->segment;
+		if ( segment->newInStack == false )
+		{
+			continue;
+		}
+		memcpy( segment->sims + job->start, segment->newSims + job->start, ( job->end - job->start ) * sizeof( b2ContactSim ) );
 	}
 }
 
@@ -1092,14 +1126,37 @@ void b2ReorderAwakeBodySims( b2World* world )
 
 	// Pass 3.
 	reorder->newIndices = b2StackAlloc( stack, bodyCount * (int)sizeof( int ), "reorder indices" );
-	reorder->newSims = b2Alloc( awakeSet->bodySims.capacity * sizeof( b2BodySim ) );
-	reorder->newStates = b2Alloc( awakeSet->bodyStates.capacity * sizeof( b2BodyState ) );
+	// N-313: into the stack when both fit (each allocation rounds up to B2_ALIGNMENT), then copied back.
+	int simBytes = bodyCount * (int)sizeof( b2BodySim );
+	int stateBytes = bodyCount * (int)sizeof( b2BodyState );
+	reorder->bodiesInStack = b2GetStackRoom( stack ) >= simBytes + stateBytes + 2 * B2_ALIGNMENT;
+	if ( reorder->bodiesInStack )
+	{
+		reorder->newSims = b2StackAlloc( stack, simBytes, "reorder body sims" );
+		reorder->newStates = b2StackAlloc( stack, stateBytes, "reorder body states" );
+	}
+	else
+	{
+		reorder->newSims = b2Alloc( awakeSet->bodySims.capacity * sizeof( b2BodySim ) );
+		reorder->newStates = b2Alloc( awakeSet->bodyStates.capacity * sizeof( b2BodyState ) );
+	}
 	b2ParallelFor( world, b2ReorderBodiesTask, bodyCount, B2_REORDER_BODY_BLOCK, reorder );
 
-	b2Free( awakeSet->bodySims.data, awakeSet->bodySims.capacity * sizeof( b2BodySim ) );
-	b2Free( awakeSet->bodyStates.data, awakeSet->bodyStates.capacity * sizeof( b2BodyState ) );
-	awakeSet->bodySims.data = reorder->newSims;
-	awakeSet->bodyStates.data = reorder->newStates;
+	if ( reorder->bodiesInStack )
+	{
+		b2ParallelFor( world, b2ReorderBodiesCopyTask, bodyCount, B2_REORDER_BODY_BLOCK, reorder );
+		b2StackFree( stack, reorder->newStates );
+		b2StackFree( stack, reorder->newSims );
+	}
+	else
+	{
+		b2Free( awakeSet->bodySims.data, awakeSet->bodySims.capacity * sizeof( b2BodySim ) );
+		b2Free( awakeSet->bodyStates.data, awakeSet->bodyStates.capacity * sizeof( b2BodyState ) );
+		awakeSet->bodySims.data = reorder->newSims;
+		awakeSet->bodyStates.data = reorder->newStates;
+	}
+	reorder->newSims = NULL;
+	reorder->newStates = NULL;
 
 	// Pass 4: every contact array, the overflow included. Sleeping and disabled sets hold no awake index.
 	int jobCapacity;
@@ -1175,7 +1232,11 @@ int b2ReorderAwakeContactSims( b2World* world, int firstSegment, int contactBudg
 			b2ReorderSegment* segment = reorder->segments + s;
 			if ( segment->count >= 2 && segmentSorted[s] == false )
 			{
-				segment->newSims = b2Alloc( segment->array->capacity * sizeof( b2ContactSim ) );
+				// N-313: into the stack when it fits, then copied back; else a new buffer that replaces the array's.
+				int bytes = segment->count * (int)sizeof( b2ContactSim );
+				segment->newInStack = b2GetStackRoom( stack ) >= bytes + B2_ALIGNMENT;
+				segment->newSims = segment->newInStack ? b2StackAlloc( stack, bytes, "reorder contact sims" )
+													   : b2Alloc( segment->array->capacity * sizeof( b2ContactSim ) );
 				reorder->sortSegments[reorder->sortSegmentCount] = s;
 				reorder->sortSegmentCount += 1;
 			}
@@ -1187,11 +1248,30 @@ int b2ReorderAwakeContactSims( b2World* world, int firstSegment, int contactBudg
 			b2ParallelFor( world, b2ReorderSortTask, reorder->sortSegmentCount, 1, reorder );
 			b2ParallelFor( world, b2ReorderContactsTask, reorder->jobCount, 1, reorder );
 
+			bool anyInStack = false;
 			for ( int k = 0; k < reorder->sortSegmentCount; ++k )
 			{
+				anyInStack = anyInStack || reorder->segments[reorder->sortSegments[k]].newInStack;
+			}
+			if ( anyInStack )
+			{
+				b2ParallelFor( world, b2ReorderContactsCopyTask, reorder->jobCount, 1, reorder );
+			}
+
+			// The stack's buffers are freed last first.
+			for ( int k = reorder->sortSegmentCount - 1; k >= 0; --k )
+			{
 				b2ReorderSegment* segment = reorder->segments + reorder->sortSegments[k];
-				b2Free( segment->array->data, segment->array->capacity * sizeof( b2ContactSim ) );
-				segment->array->data = segment->newSims;
+				if ( segment->newInStack )
+				{
+					b2StackFree( stack, segment->newSims );
+				}
+				else
+				{
+					b2Free( segment->array->data, segment->array->capacity * sizeof( b2ContactSim ) );
+					segment->array->data = segment->newSims;
+				}
+				segment->newSims = NULL;
 			}
 		}
 

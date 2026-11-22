@@ -44,6 +44,9 @@ void b2StackFree( b2Stack* alloc, void* mem );
 void b2GrowStack( b2Stack* alloc );
 
 int b2GetStackCapacity( b2Stack* alloc );
+// WeedJS N-313: the bytes the stack can still hand out from its own buffer (an allocation past them falls back to the
+// heap, and grows the stack at the next b2GrowStack).
+int b2GetStackRoom( b2Stack* alloc );
 int b2GetStackAllocation( b2Stack* alloc );
 int b2GetMaxStackAllocation( b2Stack* alloc );
 
