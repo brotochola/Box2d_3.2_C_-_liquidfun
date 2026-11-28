@@ -7,8 +7,8 @@
 
 #include <stdint.h>
 
-/* WeedJS-shaped SoA: x, y, rotation(rad), vx, vy, angularVelocity, rotC, rotS */
-#define B2_STATE_EXPORT_CHANNELS 8
+/* WeedJS-shaped SoA: x, y, rotation(rad), vx, vy, angularVelocity, rotC, rotS, speed */
+#define B2_STATE_EXPORT_CHANNELS 9
 
 enum b2WeedStateChannel
 {
@@ -20,11 +20,17 @@ enum b2WeedStateChannel
 	b2_weed_angular_velocity = 5,
 	b2_weed_rot_c = 6,
 	b2_weed_rot_s = 7,
+	/* WeedJS E-353: the length of the exported linear velocity, sqrt(vx * vx + vy * vy) (WeedJS's RigidBody.speed),
+	   written with the velocities while b2WeedEnableSpeedExport has it on. */
+	b2_weed_speed = 8,
 };
 
 void b2BindStateExportBuffer( float* buffer, int bodyCount );
 void b2BindWeedExport( float* x, float* y, float* rotation, float* vx, float* vy, float* angularVelocity,
-					   float* rotC, float* rotS, uint8_t* sleeping, int entityCapacity );
+					   float* rotC, float* rotS, float* speed, uint8_t* sleeping, int entityCapacity );
+/* WeedJS E-353: whether each export of a body's velocities also writes its speed channel. Off by default, so a scene
+   that reads no speed pays nothing; while off the channel keeps what it holds. The setting is kept across binds. */
+void b2WeedEnableSpeedExport( int enabled );
 int b2GetStateExportCapacity( void );
 void b2ExportBodyState( int entityIndex, b2WorldTransform transform, b2Vec2 linearVelocity, float angularVelocity );
 
@@ -38,9 +44,10 @@ void b2WeedPrepareMoved( int awakeBodyCount );
 const int32_t* b2WeedMovedBodies( int* capacity );
 /* WeedJS E-181, E-325: the export of an awake body at the end of its step (the finalize, or the bullet stage after a
    fast bullet's time of impact), with the body's userData (its slot): b2ExportBodyState, except that a pose equal to the
-   one the channels hold writes the velocities only; the slot or -1 goes to the step's moved entry at simIndex. */
+   one the channels hold writes the velocities only; the slot or -1 goes to the step's moved entry at simIndex.
+   E-353: linearSpeed is b2Length( linearVelocity ), which the finalize computes anyway for its sleep test. */
 void b2WeedExportAwakeBody( int simIndex, intptr_t userData, b2WorldTransform transform, b2Vec2 linearVelocity,
-							float angularVelocity );
+							float angularVelocity, float linearSpeed );
 /* WeedJS E-325: a body put to sleep (b2TrySleepIsland) with its move index in the step that finalized it
    (B2_NULL_INDEX when none): that step's moved entry gets B2_WEED_MOVED_FELL_ASLEEP. */
 void b2WeedBodyFellAsleep( int moveIndex, intptr_t userData );

@@ -1179,6 +1179,16 @@ void world_set_awake_reorder_interval( uint32_t worldPacked, int steps )
 	b2World_SetAwakeReorderInterval( unpack_world_id( worldPacked ), steps );
 }
 
+/* WeedJS E-353: each export of a body's velocities writes its speed channel too, sqrt(vx * vx + vy * vy) (RigidBody.speed:
+   the finalize's length of the velocity, which its sleep test computes anyway; 0 for a body that fell asleep). Off by
+   default, and kept across bind_game_buffers; turn it on before the bodies are made, or the ones made before it keep a
+   speed of 0 until an export writes them. */
+EMSCRIPTEN_KEEPALIVE
+void set_body_speed_export( int enabled )
+{
+	b2WeedEnableSpeedExport( enabled );
+}
+
 /* maxBodies body slots (one per entity) and maxJoints joint handles (physics.maxJoints; 0: no joint can be made). */
 EMSCRIPTEN_KEEPALIVE
 int bind_game_buffers( int maxBodies, int maxJoints )
@@ -1370,7 +1380,8 @@ int bind_game_buffers( int maxBodies, int maxJoints )
 	reset_joint_table();
 	b2BindWeedExport( g_state_buffer + 0 * maxBodies, g_state_buffer + 1 * maxBodies, g_state_buffer + 2 * maxBodies,
 					  g_state_buffer + 3 * maxBodies, g_state_buffer + 4 * maxBodies, g_state_buffer + 5 * maxBodies,
-					  g_state_buffer + 6 * maxBodies, g_state_buffer + 7 * maxBodies, g_sleeping_buffer, maxBodies );
+					  g_state_buffer + 6 * maxBodies, g_state_buffer + 7 * maxBodies, g_state_buffer + 8 * maxBodies,
+					  g_sleeping_buffer, maxBodies );
 
 	/* WeedJS E-327: no block stamped yet (0) and the epoch at 1, so WeedJS's first publish into each pose buffer copies
 	   every rotation. Without them WeedJS copies every rotation each publish, as before. */

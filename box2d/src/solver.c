@@ -644,7 +644,9 @@ static void b2FinalizeBodiesTask( int startIndex, int endIndex, int workerIndex,
 		sim->transform.q = b2NormalizeRot( b2MulRot( state->deltaRotation, sim->transform.q ) );
 
 		// Use the velocity of the farthest point on the body to account for rotation.
-		float maxVelocity = b2Length( v ) + b2AbsFloat( w ) * sim->maxExtent;
+		// WeedJS E-353: the linear speed is exported too (WeedJS's RigidBody.speed), so it is kept.
+		float linearSpeed = b2Length( v );
+		float maxVelocity = linearSpeed + b2AbsFloat( w ) * sim->maxExtent;
 
 		// Sleep needs to observe position correction as well as true velocity.
 		float maxDeltaPosition = b2Length( state->deltaPosition ) + b2AbsFloat( state->deltaRotation.s ) * sim->maxExtent;
@@ -709,6 +711,8 @@ static void b2FinalizeBodiesTask( int startIndex, int endIndex, int workerIndex,
 				else
 				{
 					b2SolveContinuous( world, simIndex, taskContext, stepContext->dt );
+					// WeedJS E-353: a time of impact takes the lost time's gravity off the velocity.
+					linearSpeed = b2Length( state->linearVelocity );
 				}
 			}
 			else
@@ -732,7 +736,7 @@ static void b2FinalizeBodiesTask( int startIndex, int endIndex, int workerIndex,
 		if ( weedExportLater == false )
 		{
 			b2WeedExportAwakeBody( simIndex, (intptr_t)body->userData, sim->transform, state->linearVelocity,
-								   state->angularVelocity );
+								   state->angularVelocity, linearSpeed );
 		}
 
 		// Any single body in an island can keep it awake
@@ -1345,7 +1349,7 @@ static void b2BulletBodyTask( int startIndex, int endIndex, int workerIndex, voi
 		b2BodyState* state = stepContext->states + simIndex;
 		b2Body* body = stepContext->world->bodies.data + sim->bodyId;
 		b2WeedExportAwakeBody( simIndex, (intptr_t)body->userData, sim->transform, state->linearVelocity,
-							   state->angularVelocity );
+							   state->angularVelocity, b2Length( state->linearVelocity ) );
 	}
 
 	b2TracyCZoneEnd( bullet_body_task );
