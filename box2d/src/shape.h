@@ -10,23 +10,18 @@
 typedef struct b2BroadPhase b2BroadPhase;
 typedef struct b2World b2World;
 
+// WeedJS E-323: hot fields first. The finalize (b2FinalizeBodiesTask and b2ComputeFatShapeAABB) reads aabb, aabbMargin,
+// nextShapeId, type, proxyKey and the geometry of every awake body's shapes each step; with a circle, a capsule or a
+// segment those end within the struct's first 64 bytes, and the struct is 64-byte aligned (its size a multiple of 64,
+// the array from b2Alloc's 64-byte alignment), so they are one cache line a shape instead of two or three. The fields
+// a new contact or pair reads (id, bodyId, sensorIndex, filter, material, the flags) follow the geometry.
 typedef struct b2Shape
 {
-	int id;
-	int bodyId;
-	int prevShapeId;
-	int nextShapeId;
-	int sensorIndex;
-	b2ShapeType type;
-	b2SurfaceMaterial material;
-	float density;
+	_Alignas( 64 ) b2AABB aabb;
 	float aabbMargin;
-	b2AABB aabb;
-	b2Vec2 localCentroid;
+	int nextShapeId;
+	b2ShapeType type;
 	int proxyKey;
-
-	b2Filter filter;
-	void* userData;
 
 	union
 	{
@@ -36,6 +31,16 @@ typedef struct b2Shape
 		b2Segment segment;
 		b2ChainSegment chainSegment;
 	};
+
+	int id;
+	int bodyId;
+	int prevShapeId;
+	int sensorIndex;
+	b2Filter filter;
+	b2SurfaceMaterial material;
+	float density;
+	b2Vec2 localCentroid;
+	void* userData;
 
 	uint16_t generation;
 	bool enableSensorEvents;

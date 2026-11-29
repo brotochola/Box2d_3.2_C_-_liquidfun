@@ -739,15 +739,15 @@ static void b2FinalizeBodiesTask( int startIndex, int endIndex, int workerIndex,
 								   state->angularVelocity, linearSpeed );
 		}
 
-		// Any single body in an island can keep it awake
-		b2Island* island = b2Array_Get( world->islands, body->islandId );
+		// Any single body in an island can keep it awake.
+		// WeedJS E-323: the bit is the island's id, so a body that keeps its island awake reads no b2Island (a random
+		// line a body); only a sleepy body reads it, for its split candidacy.
 		if ( body->sleepTime < B2_TIME_TO_SLEEP )
 		{
 			// keep island awake
-			int islandIndex = island->localIndex;
-			b2SetBit( awakeIslandBitSet, islandIndex );
+			b2SetBit( awakeIslandBitSet, body->islandId );
 		}
-		else if ( island->constraintRemoveCount > 0 )
+		else if ( b2Array_Get( world->islands, body->islandId )->constraintRemoveCount > 0 )
 		{
 			// Body wants to sleep but its island needs splitting first. Track the sleepiest candidate.
 			// Break sleep time ties using the island id to ensure determinism. The cross worker reduction
@@ -1707,13 +1707,14 @@ void b2Solve( b2World* world, b2StepContext* stepContext )
 		uint64_t transformTicks = b2FineTicks();
 
 		// Prepare contact, enlarged body, and island bit sets used in body finalization.
-		int awakeIslandCount = awakeSet->islandSims.count;
+		// WeedJS E-323: the awake island bits are by island id (the finalize reads no b2Island for them).
+		int islandIdCapacity = b2GetIdCapacity( &world->islandIdPool );
 		for ( int i = 0; i < world->workerCount; ++i )
 		{
 			b2TaskContext* taskContext = world->taskContexts.data + i;
 			taskContext->sensorHits.count = 0;
 			b2SetBitCountAndClear( &taskContext->enlargedSimBitSet, awakeBodyCount );
-			b2SetBitCountAndClear( &taskContext->awakeIslandBitSet, awakeIslandCount );
+			b2SetBitCountAndClear( &taskContext->awakeIslandBitSet, islandIdCapacity );
 			taskContext->splitIslandId = B2_NULL_INDEX;
 			taskContext->splitSleepTime = 0.0f;
 		}
@@ -2077,14 +2078,13 @@ void b2Solve( b2World* world, b2StepContext* stepContext )
 		int count = awakeSet->islandSims.count;
 		for ( int islandIndex = count - 1; islandIndex >= 0; islandIndex -= 1 )
 		{
-			if ( b2GetBit( awakeIslandBitSet, islandIndex ) == true )
+			// WeedJS E-323: the finalize set the bits by island id.
+			int islandId = islands[islandIndex].islandId;
+			if ( b2GetBit( awakeIslandBitSet, islandId ) == true )
 			{
 				// this island is still awake
 				continue;
 			}
-
-			b2IslandSim* island = islands + islandIndex;
-			int islandId = island->islandId;
 
 			b2TrySleepIsland( world, islandId );
 		}
