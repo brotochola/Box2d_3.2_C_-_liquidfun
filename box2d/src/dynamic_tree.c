@@ -1281,6 +1281,77 @@ b2TreeStats b2DynamicTree_CastBox( const b2DynamicTree* tree, const b2BoxCastInp
 
 #if B2_TREE_HEURISTIC == 0
 
+// The bounds of the leaf centers, in order: what the median split partitions about.
+static void b2CenterBoundsScalar( const b2Vec2* centers, int count, b2Vec2* lower, b2Vec2* upper )
+{
+	b2Vec2 lowerBound = centers[0];
+	b2Vec2 upperBound = centers[0];
+
+	for ( int i = 1; i < count; ++i )
+	{
+		lowerBound = b2Min( lowerBound, centers[i] );
+		upperBound = b2Max( upperBound, centers[i] );
+	}
+
+	*lower = lowerBound;
+	*upper = upperBound;
+}
+
+// WeedJS E-580: the bounds of the leaf centers four floats (two centers) at a time, a lane-wise min and max with two
+// accumulators each. Under Emscripten the scalar loop's min and max are wasm's f32.min and f32.max, which V8 implements
+// as a branchy sequence for their NaN and signed-zero rules, four per center on dependent chains; Emscripten's
+// _mm_min_ps and _mm_max_ps are a vector compare and select. The bounds are the same values (a min and a max over the
+// same set; a zero's sign can differ, which no comparison after them sees), so the rebuilt tree is the same. Like the
+// rest of the build (-ffast-math), this assumes no NaN center. The no-SIMD build keeps the scalar loop.
+static void b2CenterBounds( const b2Vec2* centers, int count, b2Vec2* lower, b2Vec2* upper )
+{
+#if defined( B2_SIMD_SSE2 ) || defined( B2_SIMD_AVX2 )
+	if ( count >= 8 )
+	{
+		const float* p = &centers[0].x;
+		__m128 lower0 = _mm_loadu_ps( p );
+		__m128 lower1 = _mm_loadu_ps( p + 4 );
+		__m128 upper0 = lower0;
+		__m128 upper1 = lower1;
+
+		int i = 4;
+		for ( ; i + 4 <= count; i += 4 )
+		{
+			__m128 a = _mm_loadu_ps( p + 2 * i );
+			__m128 b = _mm_loadu_ps( p + 2 * i + 4 );
+			lower0 = _mm_min_ps( lower0, a );
+			upper0 = _mm_max_ps( upper0, a );
+			lower1 = _mm_min_ps( lower1, b );
+			upper1 = _mm_max_ps( upper1, b );
+		}
+
+		// Lanes 0 and 2 hold x, 1 and 3 hold y.
+		lower0 = _mm_min_ps( lower0, lower1 );
+		upper0 = _mm_max_ps( upper0, upper1 );
+		lower0 = _mm_min_ps( lower0, _mm_movehl_ps( lower0, lower0 ) );
+		upper0 = _mm_max_ps( upper0, _mm_movehl_ps( upper0, upper0 ) );
+
+		float l[4], u[4];
+		_mm_storeu_ps( l, lower0 );
+		_mm_storeu_ps( u, upper0 );
+		b2Vec2 lowerBound = { l[0], l[1] };
+		b2Vec2 upperBound = { u[0], u[1] };
+
+		for ( ; i < count; ++i )
+		{
+			lowerBound = b2Min( lowerBound, centers[i] );
+			upperBound = b2Max( upperBound, centers[i] );
+		}
+
+		*lower = lowerBound;
+		*upper = upperBound;
+		return;
+	}
+#endif
+
+	b2CenterBoundsScalar( centers, count, lower, upper );
+}
+
 // Median split heuristic
 static int b2PartitionMid( int* indices, b2Vec2* centers, int count )
 {
@@ -1290,14 +1361,8 @@ static int b2PartitionMid( int* indices, b2Vec2* centers, int count )
 		return count / 2;
 	}
 
-	b2Vec2 lowerBound = centers[0];
-	b2Vec2 upperBound = centers[0];
-
-	for ( int i = 1; i < count; ++i )
-	{
-		lowerBound = b2Min( lowerBound, centers[i] );
-		upperBound = b2Max( upperBound, centers[i] );
-	}
+	b2Vec2 lowerBound, upperBound;
+	b2CenterBounds( centers, count, &lowerBound, &upperBound );
 
 	b2Vec2 d = b2Sub( upperBound, lowerBound );
 	b2Vec2 c = { 0.5f * ( lowerBound.x + upperBound.x ), 0.5f * ( lowerBound.y + upperBound.y ) };
