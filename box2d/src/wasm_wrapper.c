@@ -39,10 +39,13 @@
 #define START_CONTACT_EVENTS 10000
 #define START_SENSOR_EVENTS 10000
 #define START_CONTACT_HIT_EVENTS 128
-#define MAX_JOINT_EVENTS 256
+/* WeedJS N-476: the joint event buffer likewise starts with room for 256 events and grows to a step's count. It was
+   fixed at 256, and a step in which more joints passed their force or torque threshold dropped the rest, uncounted:
+   those joints did not break that step. */
+#define START_JOINT_EVENTS 256
 #define MAX_MOVER_PLANES 32
 #define MOVER_PLANE_FLOATS 8
-#define EVENT_HEADER_INTS 12
+#define EVENT_HEADER_INTS 13
 #define CONTACT_PAIR_INTS 2
 
 enum b2GameBodyType
@@ -123,6 +126,8 @@ static int32_t* g_joint_events = NULL;
 static int g_contact_event_capacity = 0;
 static int g_sensor_event_capacity = 0;
 static int g_contact_hit_capacity = 0;
+/* WeedJS N-476: how many events the joint event buffer holds; a growth bumps the same generation. */
+static int g_joint_event_capacity = 0;
 static int32_t g_event_buffer_generation = 0;
 static float* g_mover_planes = NULL;
 static int32_t* g_body_moved = NULL;
@@ -173,6 +178,8 @@ enum EventHeaderIndex
 	b2_event_joint_event_count = 10,
 	/* WeedJS N-474: g_event_buffer_generation, kept across steps (clear_event_counts writes it back). */
 	b2_event_buffer_generation = 11,
+	/* WeedJS N-476: the step's joint events the joint event buffer had no room for. */
+	b2_event_joint_dropped_count = 12,
 };
 
 static uint64_t normalize_mask_bits( uint32_t maskBits )
@@ -718,16 +725,27 @@ static void export_joint_events( b2WorldId worldId )
 
 	b2JointEvents events = b2World_GetJointEvents( worldId );
 	int count = 0;
-	for ( int i = 0; i < events.count && count < MAX_JOINT_EVENTS; ++i )
+	int droppedCount = 0;
+
+	// WeedJS N-476: room for every joint event of the step (a failed growth keeps the room there is and counts the rest).
+	grow_event_buffers( (void**)&g_joint_events, NULL, &g_joint_event_capacity, events.count, sizeof( int32_t ) );
+
+	for ( int i = 0; i < events.count; ++i )
 	{
 		intptr_t weedIdx = (intptr_t)events.jointEvents[i].userData;
 		if ( weedIdx < 0 )
 		{
 			continue;
 		}
+		if ( count >= g_joint_event_capacity )
+		{
+			droppedCount++;
+			continue;
+		}
 		g_joint_events[count++] = (int32_t)weedIdx;
 	}
 	write_event_header_count( b2_event_joint_event_count, count );
+	write_event_header_count( b2_event_joint_dropped_count, droppedCount );
 }
 
 /* WeedJS E-325: the moved list WeedJS rewrites the spatial grid from, compacted in awake order from the entries the
@@ -1367,7 +1385,7 @@ int bind_game_buffers( int maxBodies, int maxJoints )
 	g_contact_hit = (float*)malloc( START_CONTACT_HIT_EVENTS * QUERY_HIT_FLOATS * sizeof( float ) );
 	g_sensor_begin = (int32_t*)malloc( START_SENSOR_EVENTS * CONTACT_PAIR_INTS * sizeof( int32_t ) );
 	g_sensor_end = (int32_t*)malloc( START_SENSOR_EVENTS * CONTACT_PAIR_INTS * sizeof( int32_t ) );
-	g_joint_events = (int32_t*)malloc( MAX_JOINT_EVENTS * sizeof( int32_t ) );
+	g_joint_events = (int32_t*)malloc( START_JOINT_EVENTS * sizeof( int32_t ) );
 	g_mover_planes = (float*)malloc( MAX_MOVER_PLANES * MOVER_PLANE_FLOATS * sizeof( float ) );
 	g_body_moved = (int32_t*)malloc( (size_t)maxBodies * sizeof( int32_t ) );
 	g_body_fell_asleep = (uint8_t*)malloc( (size_t)maxBodies * sizeof( uint8_t ) );
@@ -1427,11 +1445,13 @@ int bind_game_buffers( int maxBodies, int maxJoints )
 		g_contact_event_capacity = 0;
 		g_sensor_event_capacity = 0;
 		g_contact_hit_capacity = 0;
+		g_joint_event_capacity = 0;
 		return 0;
 	}
 	g_contact_event_capacity = START_CONTACT_EVENTS;
 	g_sensor_event_capacity = START_SENSOR_EVENTS;
 	g_contact_hit_capacity = START_CONTACT_HIT_EVENTS;
+	g_joint_event_capacity = START_JOINT_EVENTS;
 	g_event_buffer_generation += 1;
 
 	memset( g_state_buffer, 0, stateFloatCount * sizeof( float ) );
@@ -1455,7 +1475,7 @@ int bind_game_buffers( int maxBodies, int maxJoints )
 	memset( g_contact_hit, 0, START_CONTACT_HIT_EVENTS * QUERY_HIT_FLOATS * sizeof( float ) );
 	memset( g_sensor_begin, 0, START_SENSOR_EVENTS * CONTACT_PAIR_INTS * sizeof( int32_t ) );
 	memset( g_sensor_end, 0, START_SENSOR_EVENTS * CONTACT_PAIR_INTS * sizeof( int32_t ) );
-	memset( g_joint_events, 0, MAX_JOINT_EVENTS * sizeof( int32_t ) );
+	memset( g_joint_events, 0, START_JOINT_EVENTS * sizeof( int32_t ) );
 	memset( g_mover_planes, 0, MAX_MOVER_PLANES * MOVER_PLANE_FLOATS * sizeof( float ) );
 	memset( g_body_moved, 0, (size_t)maxBodies * sizeof( int32_t ) );
 	memset( g_body_fell_asleep, 0, (size_t)maxBodies * sizeof( uint8_t ) );
@@ -2911,10 +2931,12 @@ int get_joint_events_byte_offset( void )
 	return g_joint_events == NULL ? 0 : (int)( (uintptr_t)g_joint_events );
 }
 
+/* WeedJS N-476: the joint event buffer's room now; like the contact buffers it grows with the steps' events and moves
+   with the event header's buffer generation (word 11). 0 before bind_game_buffers. */
 EMSCRIPTEN_KEEPALIVE
 int get_joint_event_capacity( void )
 {
-	return MAX_JOINT_EVENTS;
+	return g_joint_event_capacity;
 }
 
 EMSCRIPTEN_KEEPALIVE
