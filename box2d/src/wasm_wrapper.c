@@ -6,10 +6,12 @@
 #include "liquidfun/lf_particle_system.h"
 
 #include <emscripten.h>
+#include <malloc.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 // SIMD or no SIMD (NO_SIMD_BUILD.md): LF_WASM_SSE2 code has a plain loop after it that does the
 // same work, which is all the no-SIMD build (BOX2D_DISABLE_SIMD, no -msse2) runs.
@@ -31,13 +33,16 @@
 #define MAX_QUERY_SLOTS 512
 #define MAX_RAY_HITS 64
 #define QUERY_HIT_FLOATS 8
-#define MAX_CONTACT_EVENTS 10000
-#define MAX_SENSOR_EVENTS 10000
-#define MAX_CONTACT_HIT_EVENTS 128
+/* WeedJS N-474: the contact, sensor and hit event buffers start with room for this many events of a kind and grow to a
+   step's count (grow_event_buffers), so no event is dropped while Box2D's memory has room. They were fixed at these, and a
+   step that began or ended more contacts or sensor overlaps of a kind dropped the rest (and hits past 128, uncounted). */
+#define START_CONTACT_EVENTS 10000
+#define START_SENSOR_EVENTS 10000
+#define START_CONTACT_HIT_EVENTS 128
 #define MAX_JOINT_EVENTS 256
 #define MAX_MOVER_PLANES 32
 #define MOVER_PLANE_FLOATS 8
-#define EVENT_HEADER_INTS 11
+#define EVENT_HEADER_INTS 12
 #define CONTACT_PAIR_INTS 2
 
 enum b2GameBodyType
@@ -113,6 +118,12 @@ static float* g_contact_hit = NULL;
 static int32_t* g_sensor_begin = NULL;
 static int32_t* g_sensor_end = NULL;
 static int32_t* g_joint_events = NULL;
+/* WeedJS N-474: how many events each buffer holds (contact begin and end share one; so do sensor begin and end), and the
+   generation of the buffers' places, which the event header carries: WeedJS rebinds its views when it changes. */
+static int g_contact_event_capacity = 0;
+static int g_sensor_event_capacity = 0;
+static int g_contact_hit_capacity = 0;
+static int32_t g_event_buffer_generation = 0;
 static float* g_mover_planes = NULL;
 static int32_t* g_body_moved = NULL;
 static uint8_t* g_body_fell_asleep = NULL;
@@ -160,6 +171,8 @@ enum EventHeaderIndex
 	b2_event_contact_dropped_count = 8,
 	b2_event_sensor_dropped_count = 9,
 	b2_event_joint_event_count = 10,
+	/* WeedJS N-474: g_event_buffer_generation, kept across steps (clear_event_counts writes it back). */
+	b2_event_buffer_generation = 11,
 };
 
 static uint64_t normalize_mask_bits( uint32_t maskBits )
@@ -386,6 +399,60 @@ static void clear_event_counts( void )
 	}
 
 	memset( g_event_header, 0, EVENT_HEADER_INTS * sizeof( int32_t ) );
+	g_event_header[b2_event_buffer_generation] = g_event_buffer_generation;
+}
+
+/* WeedJS N-474: the bytes malloc can still hand out: the memory past the heap's break (the memory never grows: WeedJS
+   imports it with its initial size as its maximum) and the free chunks below it. mallinfo walks the heap: only for a
+   growth, which a scene does a few times. */
+static size_t heap_room_bytes( void )
+{
+	size_t limit = (size_t)__builtin_wasm_memory_size( 0 ) * 65536u;
+	size_t top = (size_t)sbrk( 0 );
+	struct mallinfo info = mallinfo();
+	return ( limit > top ? limit - top : 0 ) + (size_t)info.fordblks;
+}
+
+/* WeedJS N-474: room for count events in a pair of event buffers (begin and end, entryBytes each), *capacity events
+   each; the step's events are written whole after this, so nothing is copied over. Grows to half again the count, so
+   a crowd that keeps growing reallocates a few times, not every step. It grows only while the heap keeps as much again
+   free for Box2D (a failed malloc aborts this build, ABORTING_MALLOC); otherwise it keeps the old pair and returns
+   false: the caller drops what does not fit, as before, and counts it. A moved pair bumps the generation in the event
+   header, where WeedJS reads it. second may be NULL for a single buffer. */
+static bool grow_event_buffers( void** first, void** second, int* capacity, int count, size_t entryBytes )
+{
+	if ( count <= *capacity )
+	{
+		return true;
+	}
+
+	int grownCapacity = count + count / 2;
+	size_t grownBytes = (size_t)grownCapacity * entryBytes * ( second != NULL ? 2u : 1u );
+	if ( heap_room_bytes() < 2u * grownBytes )
+	{
+		return false;
+	}
+
+	void* grownFirst = malloc( (size_t)grownCapacity * entryBytes );
+	void* grownSecond = second != NULL ? malloc( (size_t)grownCapacity * entryBytes ) : NULL;
+	if ( grownFirst == NULL || ( second != NULL && grownSecond == NULL ) )
+	{
+		free( grownFirst );
+		free( grownSecond );
+		return false;
+	}
+
+	free( *first );
+	*first = grownFirst;
+	if ( second != NULL )
+	{
+		free( *second );
+		*second = grownSecond;
+	}
+	*capacity = grownCapacity;
+	g_event_buffer_generation += 1;
+	write_event_header_count( b2_event_buffer_generation, g_event_buffer_generation );
+	return true;
 }
 
 typedef struct OverlapCollectCtx
@@ -509,6 +576,13 @@ static void export_contact_events( b2WorldId worldId )
 	int hitCount = 0;
 	int droppedCount = 0;
 
+	// WeedJS N-474: room for every event of the step (a failed growth keeps the room there is and counts the rest).
+	int pairCount = events.beginCount > events.endCount ? events.beginCount : events.endCount;
+	grow_event_buffers( (void**)&g_contact_begin, (void**)&g_contact_end, &g_contact_event_capacity, pairCount,
+						CONTACT_PAIR_INTS * sizeof( int32_t ) );
+	grow_event_buffers( (void**)&g_contact_hit, NULL, &g_contact_hit_capacity, events.hitCount,
+						QUERY_HIT_FLOATS * sizeof( float ) );
+
 	for ( int i = 0; i < events.beginCount; ++i )
 	{
 		int slotA = slot_from_shape( events.beginEvents[i].shapeIdA );
@@ -517,7 +591,7 @@ static void export_contact_events( b2WorldId worldId )
 		{
 			continue;
 		}
-		if ( beginCount >= MAX_CONTACT_EVENTS )
+		if ( beginCount >= g_contact_event_capacity )
 		{
 			droppedCount++;
 			continue;
@@ -535,7 +609,7 @@ static void export_contact_events( b2WorldId worldId )
 		{
 			continue;
 		}
-		if ( endCount >= MAX_CONTACT_EVENTS )
+		if ( endCount >= g_contact_event_capacity )
 		{
 			droppedCount++;
 			continue;
@@ -545,12 +619,17 @@ static void export_contact_events( b2WorldId worldId )
 		endCount++;
 	}
 
-	for ( int i = 0; i < events.hitCount && hitCount < MAX_CONTACT_HIT_EVENTS; ++i )
+	for ( int i = 0; i < events.hitCount; ++i )
 	{
 		int slotA = slot_from_shape( events.hitEvents[i].shapeIdA );
 		int slotB = slot_from_shape( events.hitEvents[i].shapeIdB );
 		if ( slotA < 0 || slotB < 0 )
 		{
+			continue;
+		}
+		if ( hitCount >= g_contact_hit_capacity )
+		{
+			droppedCount++;
 			continue;
 		}
 		float* row = g_contact_hit + hitCount * QUERY_HIT_FLOATS;
@@ -583,6 +662,11 @@ static void export_sensor_events( b2WorldId worldId )
 	int endCount = 0;
 	int droppedCount = 0;
 
+	// WeedJS N-474: room for every event of the step (a failed growth keeps the room there is and counts the rest).
+	int pairCount = events.beginCount > events.endCount ? events.beginCount : events.endCount;
+	grow_event_buffers( (void**)&g_sensor_begin, (void**)&g_sensor_end, &g_sensor_event_capacity, pairCount,
+						CONTACT_PAIR_INTS * sizeof( int32_t ) );
+
 	for ( int i = 0; i < events.beginCount; ++i )
 	{
 		int sensorSlot = slot_from_shape( events.beginEvents[i].sensorShapeId );
@@ -591,7 +675,7 @@ static void export_sensor_events( b2WorldId worldId )
 		{
 			continue;
 		}
-		if ( beginCount >= MAX_SENSOR_EVENTS )
+		if ( beginCount >= g_sensor_event_capacity )
 		{
 			droppedCount++;
 			continue;
@@ -609,7 +693,7 @@ static void export_sensor_events( b2WorldId worldId )
 		{
 			continue;
 		}
-		if ( endCount >= MAX_SENSOR_EVENTS )
+		if ( endCount >= g_sensor_event_capacity )
 		{
 			droppedCount++;
 			continue;
@@ -1278,11 +1362,11 @@ int bind_game_buffers( int maxBodies, int maxJoints )
 	g_query_slots = (int32_t*)malloc( MAX_QUERY_SLOTS * sizeof( int32_t ) );
 	g_query_hits = (float*)malloc( MAX_RAY_HITS * QUERY_HIT_FLOATS * sizeof( float ) );
 	g_event_header = (int32_t*)malloc( EVENT_HEADER_INTS * sizeof( int32_t ) );
-	g_contact_begin = (int32_t*)malloc( MAX_CONTACT_EVENTS * CONTACT_PAIR_INTS * sizeof( int32_t ) );
-	g_contact_end = (int32_t*)malloc( MAX_CONTACT_EVENTS * CONTACT_PAIR_INTS * sizeof( int32_t ) );
-	g_contact_hit = (float*)malloc( MAX_CONTACT_HIT_EVENTS * QUERY_HIT_FLOATS * sizeof( float ) );
-	g_sensor_begin = (int32_t*)malloc( MAX_SENSOR_EVENTS * CONTACT_PAIR_INTS * sizeof( int32_t ) );
-	g_sensor_end = (int32_t*)malloc( MAX_SENSOR_EVENTS * CONTACT_PAIR_INTS * sizeof( int32_t ) );
+	g_contact_begin = (int32_t*)malloc( START_CONTACT_EVENTS * CONTACT_PAIR_INTS * sizeof( int32_t ) );
+	g_contact_end = (int32_t*)malloc( START_CONTACT_EVENTS * CONTACT_PAIR_INTS * sizeof( int32_t ) );
+	g_contact_hit = (float*)malloc( START_CONTACT_HIT_EVENTS * QUERY_HIT_FLOATS * sizeof( float ) );
+	g_sensor_begin = (int32_t*)malloc( START_SENSOR_EVENTS * CONTACT_PAIR_INTS * sizeof( int32_t ) );
+	g_sensor_end = (int32_t*)malloc( START_SENSOR_EVENTS * CONTACT_PAIR_INTS * sizeof( int32_t ) );
 	g_joint_events = (int32_t*)malloc( MAX_JOINT_EVENTS * sizeof( int32_t ) );
 	g_mover_planes = (float*)malloc( MAX_MOVER_PLANES * MOVER_PLANE_FLOATS * sizeof( float ) );
 	g_body_moved = (int32_t*)malloc( (size_t)maxBodies * sizeof( int32_t ) );
@@ -1340,8 +1424,15 @@ int bind_game_buffers( int maxBodies, int maxJoints )
 		/* No slot or joint handle is usable until a bind succeeds (every check compares with the capacities). */
 		g_capacity = 0;
 		g_joint_capacity = 0;
+		g_contact_event_capacity = 0;
+		g_sensor_event_capacity = 0;
+		g_contact_hit_capacity = 0;
 		return 0;
 	}
+	g_contact_event_capacity = START_CONTACT_EVENTS;
+	g_sensor_event_capacity = START_SENSOR_EVENTS;
+	g_contact_hit_capacity = START_CONTACT_HIT_EVENTS;
+	g_event_buffer_generation += 1;
 
 	memset( g_state_buffer, 0, stateFloatCount * sizeof( float ) );
 	/* Identity rotation: cos=1, sin=0 until first export */
@@ -1358,11 +1449,12 @@ int bind_game_buffers( int maxBodies, int maxJoints )
 	memset( g_query_slots, 0, MAX_QUERY_SLOTS * sizeof( int32_t ) );
 	memset( g_query_hits, 0, MAX_RAY_HITS * QUERY_HIT_FLOATS * sizeof( float ) );
 	memset( g_event_header, 0, EVENT_HEADER_INTS * sizeof( int32_t ) );
-	memset( g_contact_begin, 0, MAX_CONTACT_EVENTS * CONTACT_PAIR_INTS * sizeof( int32_t ) );
-	memset( g_contact_end, 0, MAX_CONTACT_EVENTS * CONTACT_PAIR_INTS * sizeof( int32_t ) );
-	memset( g_contact_hit, 0, MAX_CONTACT_HIT_EVENTS * QUERY_HIT_FLOATS * sizeof( float ) );
-	memset( g_sensor_begin, 0, MAX_SENSOR_EVENTS * CONTACT_PAIR_INTS * sizeof( int32_t ) );
-	memset( g_sensor_end, 0, MAX_SENSOR_EVENTS * CONTACT_PAIR_INTS * sizeof( int32_t ) );
+	g_event_header[b2_event_buffer_generation] = g_event_buffer_generation;
+	memset( g_contact_begin, 0, START_CONTACT_EVENTS * CONTACT_PAIR_INTS * sizeof( int32_t ) );
+	memset( g_contact_end, 0, START_CONTACT_EVENTS * CONTACT_PAIR_INTS * sizeof( int32_t ) );
+	memset( g_contact_hit, 0, START_CONTACT_HIT_EVENTS * QUERY_HIT_FLOATS * sizeof( float ) );
+	memset( g_sensor_begin, 0, START_SENSOR_EVENTS * CONTACT_PAIR_INTS * sizeof( int32_t ) );
+	memset( g_sensor_end, 0, START_SENSOR_EVENTS * CONTACT_PAIR_INTS * sizeof( int32_t ) );
 	memset( g_joint_events, 0, MAX_JOINT_EVENTS * sizeof( int32_t ) );
 	memset( g_mover_planes, 0, MAX_MOVER_PLANES * MOVER_PLANE_FLOATS * sizeof( float ) );
 	memset( g_body_moved, 0, (size_t)maxBodies * sizeof( int32_t ) );
@@ -2849,22 +2941,24 @@ int get_query_hit_float_stride( void )
 	return QUERY_HIT_FLOATS;
 }
 
+/* WeedJS N-474: the event buffers' room now; it grows with the steps' events, and the event header's buffer generation
+   (word 11) changes whenever a buffer moves. 0 before bind_game_buffers. */
 EMSCRIPTEN_KEEPALIVE
 int get_contact_event_capacity( void )
 {
-	return MAX_CONTACT_EVENTS;
+	return g_contact_event_capacity;
 }
 
 EMSCRIPTEN_KEEPALIVE
 int get_sensor_event_capacity( void )
 {
-	return MAX_SENSOR_EVENTS;
+	return g_sensor_event_capacity;
 }
 
 EMSCRIPTEN_KEEPALIVE
 int get_contact_hit_capacity( void )
 {
-	return MAX_CONTACT_HIT_EVENTS;
+	return g_contact_hit_capacity;
 }
 
 EMSCRIPTEN_KEEPALIVE
