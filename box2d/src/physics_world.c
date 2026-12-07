@@ -453,6 +453,66 @@ static inline b2BodySim* b2ResolveContactBodySim( b2World* world, b2BodySim* awa
 	return b2GetBodySim( world, b2Array_Get( world->bodies, bodyId ) );
 }
 
+// WeedJS E-591: the narrow phase waits on memory more than on arithmetic. Most awake contacts recycle their manifold, and
+// what a contact reads beside its own sim is scattered: two fat AABBs by shape id and two body sims by awake index. One
+// contact at a time, the CPU waits for each of those lines in turn. Wasm has no prefetch instruction, so before a run of
+// B2_COLLIDE_TOUCH_RUN contacts the task reads one byte of every line the run will read: those loads do not depend on
+// each other, so their misses overlap, and the contacts then find their lines in cache. The pass only reads, so every
+// result is the same. In the WeedJS crowd harness a run of 16 cut the collide task 14 %, 32 cut it 18 %, 64 cut it 22 %,
+// and 128 or 256 no more than 64 (64 contacts touch about 384 lines, 24 KB).
+#define B2_COLLIDE_TOUCH_RUN 64
+
+static inline void b2TouchLine( const void* address )
+{
+	(void)*(volatile const uint8_t*)address;
+}
+
+// Both cache lines a body sim can span, for one encoded as the narrow phase finds it (awake, static or neither).
+static inline void b2TouchContactBodySim( const b2BodySim* awakeSims, const b2BodySim* staticSims, int encodedIndex )
+{
+	const b2BodySim* bodySim;
+	if ( encodedIndex >= 0 )
+	{
+		bodySim = awakeSims + encodedIndex;
+	}
+	else if ( b2IsStaticSimIndex( encodedIndex ) )
+	{
+		bodySim = staticSims - encodedIndex - 2;
+	}
+	else
+	{
+		return;
+	}
+
+	b2TouchLine( bodySim );
+	b2TouchLine( (const uint8_t*)bodySim + sizeof( b2BodySim ) - 1 );
+}
+
+static void b2TouchCollideRun( const b2ContactCollideSpan* spans, int spanIndex, int startIndex, int endIndex,
+							   const b2AABB* fatAABBs, const b2BodySim* awakeSims, const b2BodySim* staticSims )
+{
+	int spanStart = spans[spanIndex].start;
+	int spanEnd = spans[spanIndex + 1].start;
+	const b2ContactSim* spanBase = spans[spanIndex].contacts;
+
+	for ( int contactIndex = startIndex; contactIndex < endIndex; ++contactIndex )
+	{
+		if ( contactIndex == spanEnd )
+		{
+			spanIndex += 1;
+			spanStart = spans[spanIndex].start;
+			spanEnd = spans[spanIndex + 1].start;
+			spanBase = spans[spanIndex].contacts;
+		}
+
+		const b2ContactSim* contactSim = spanBase + ( contactIndex - spanStart );
+		b2TouchLine( fatAABBs + contactSim->shapeIdA );
+		b2TouchLine( fatAABBs + contactSim->shapeIdB );
+		b2TouchContactBodySim( awakeSims, staticSims, contactSim->encodedBodySimA );
+		b2TouchContactBodySim( awakeSims, staticSims, contactSim->encodedBodySimB );
+	}
+}
+
 static void b2CollideTask( int startIndex, int endIndex, int workerIndex, void* context )
 {
 	b2TracyCZoneNC( collide_task, "Collide", b2_colorDodgerBlue, true );
@@ -483,6 +543,7 @@ static void b2CollideTask( int startIndex, int endIndex, int workerIndex, void* 
 	float speculativeDistance = B2_SPECULATIVE_DISTANCE;
 	float recycleDistanceNonTouching = b2MinFloat( recycleDistance, speculativeDistance );
 
+	int touchedEnd = startIndex;
 	for ( int contactIndex = startIndex; contactIndex < endIndex; ++contactIndex )
 	{
 		if ( contactIndex == spanEnd )
@@ -491,6 +552,12 @@ static void b2CollideTask( int startIndex, int endIndex, int workerIndex, void* 
 			spanStart = spans[spanIndex].start;
 			spanEnd = spans[spanIndex + 1].start;
 			spanBase = spans[spanIndex].contacts;
+		}
+
+		if ( contactIndex == touchedEnd )
+		{
+			touchedEnd = b2MinInt( contactIndex + B2_COLLIDE_TOUCH_RUN, endIndex );
+			b2TouchCollideRun( spans, spanIndex, contactIndex, touchedEnd, fatAABBs, awakeSims, staticSims );
 		}
 
 		b2ContactSim* contactSim = spanBase + ( contactIndex - spanStart );
