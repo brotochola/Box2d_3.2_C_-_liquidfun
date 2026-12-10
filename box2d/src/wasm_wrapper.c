@@ -1,6 +1,7 @@
 // box2d/src/wasm_wrapper.c — physics glue in physics_post.js (post-js)
 #include "box2d/box2d.h"
 #include "body.h"
+#include "joint.h"
 #include "shape.h"
 #include "state_export.h"
 #include "liquidfun/lf_particle_system.h"
@@ -1081,19 +1082,6 @@ static void capture_weld_relative_rotation( b2JointDef* jointDef, b2BodyId bodyA
 	b2Rot qB = b2Body_GetRotation( bodyB );
 	jointDef->localFrameA.q = b2Rot_identity;
 	jointDef->localFrameB.q = b2InvMulRot( qB, qA );
-}
-
-static void set_joint_anchors_axis( b2JointDef* jointDef, b2BodyId bodyA, b2BodyId bodyB, float anchorX, float anchorY,
-									float axisAngle )
-{
-	b2Pos pivot = { anchorX, anchorY };
-	b2Rot axisRot = b2MakeRot( axisAngle );
-	jointDef->bodyIdA = bodyA;
-	jointDef->bodyIdB = bodyB;
-	jointDef->localFrameA.p = b2Body_GetLocalPoint( bodyA, pivot );
-	jointDef->localFrameB.p = b2Body_GetLocalPoint( bodyB, pivot );
-	jointDef->localFrameA.q = axisRot;
-	jointDef->localFrameB.q = axisRot;
 }
 
 static int store_joint_handle( b2JointId jointId )
@@ -2544,10 +2532,12 @@ int create_distance_joint( uint32_t worldPacked, int slotA, int slotB, float anc
 	return store_joint_handle( b2CreateDistanceJoint( unpack_world_id( worldPacked ), &def ) );
 }
 
+// WeedJS N-557. axisAngle is body A's. B's frame holds that axis in B's own space, so the two keep the turn they have
+// between them now, as the weld does.
 EMSCRIPTEN_KEEPALIVE
-int create_prismatic_joint( uint32_t worldPacked, int slotA, int slotB, float anchorX, float anchorY, float axisAngle,
-							int enableLimit, float lowerTranslation, float upperTranslation, int enableMotor,
-							float motorSpeed, float maxMotorForce )
+int create_prismatic_joint_local( uint32_t worldPacked, int slotA, int slotB, float lax, float lay, float lbx, float lby,
+								  float axisAngle, int enableLimit, float lowerTranslation, float upperTranslation,
+								  int enableMotor, float motorSpeed, float maxMotorForce )
 {
 	b2BodyId bodyA = slot_body( slotA );
 	b2BodyId bodyB = slot_body( slotB );
@@ -2557,7 +2547,10 @@ int create_prismatic_joint( uint32_t worldPacked, int slotA, int slotB, float an
 	}
 
 	b2PrismaticJointDef def = b2DefaultPrismaticJointDef();
-	set_joint_anchors_axis( &def.base, bodyA, bodyB, anchorX, anchorY, axisAngle );
+	set_joint_local_anchors( &def.base, bodyA, bodyB, lax, lay, lbx, lby );
+	capture_weld_relative_rotation( &def.base, bodyA, bodyB );
+	def.base.localFrameA.q = b2MakeRot( axisAngle );
+	def.base.localFrameB.q = b2MulRot( def.base.localFrameB.q, def.base.localFrameA.q );
 	def.enableLimit = enableLimit != 0;
 	def.lowerTranslation = lowerTranslation;
 	def.upperTranslation = upperTranslation;
@@ -2672,6 +2665,107 @@ int create_weld_joint_local( uint32_t worldPacked, int slotA, int slotB, float l
 	def.angularDampingRatio = angularDampingRatio;
 
 	return store_joint_handle( b2CreateWeldJoint( unpack_world_id( worldPacked ), &def ) );
+}
+
+/* WeedJS N-558: Joint.update on the live joint, which keeps its impulses. JS calls these when a value changed, so the
+   bodies wake. The fields are written here and not through b2RevoluteJoint_SetLimits and its like: each of those brings
+   Box2D's replay recorder into the module (15 KB for the twelve). */
+static b2JointSim* wake_joint( int handle )
+{
+	if ( handle < 0 || handle >= g_joint_capacity || !g_joints[handle].active || !b2Joint_IsValid( g_joints[handle].id ) )
+	{
+		return NULL;
+	}
+	b2JointId jointId = g_joints[handle].id;
+	b2World* world = b2GetWorld( jointId.world0 );
+	b2Joint* joint = b2GetJointFullId( world, jointId );
+	b2WakeBody( world, b2Array_Get( world->bodies, joint->edges[0].bodyId ) );
+	b2WakeBody( world, b2Array_Get( world->bodies, joint->edges[1].bodyId ) );
+	// Waking moves the joint's sim to the awake set: looked up after.
+	return b2GetJointSim( world, joint );
+}
+
+/* The limits and the motor of a hinge or a slider. */
+EMSCRIPTEN_KEEPALIVE
+void update_motor_joint( int handle, int enableLimit, float lower, float upper, int enableMotor, float motorSpeed,
+						 float maxMotor )
+{
+	b2JointSim* sim = wake_joint( handle );
+	if ( sim == NULL )
+	{
+		return;
+	}
+	if ( sim->type == b2_prismaticJoint )
+	{
+		b2PrismaticJoint* joint = &sim->prismaticJoint;
+		if ( joint->enableLimit != ( enableLimit != 0 ) )
+		{
+			joint->enableLimit = enableLimit != 0;
+			joint->lowerImpulse = 0.0f;
+			joint->upperImpulse = 0.0f;
+		}
+		if ( joint->enableMotor != ( enableMotor != 0 ) )
+		{
+			joint->enableMotor = enableMotor != 0;
+			joint->motorImpulse = 0.0f;
+		}
+		joint->lowerTranslation = b2MinFloat( lower, upper );
+		joint->upperTranslation = b2MaxFloat( lower, upper );
+		joint->motorSpeed = motorSpeed;
+		joint->maxMotorForce = maxMotor;
+	}
+	else if ( sim->type == b2_revoluteJoint )
+	{
+		b2RevoluteJoint* joint = &sim->revoluteJoint;
+		if ( joint->enableLimit != ( enableLimit != 0 ) )
+		{
+			joint->enableLimit = enableLimit != 0;
+			joint->lowerImpulse = 0.0f;
+			joint->upperImpulse = 0.0f;
+		}
+		if ( joint->enableMotor != ( enableMotor != 0 ) )
+		{
+			joint->enableMotor = enableMotor != 0;
+			joint->motorImpulse = 0.0f;
+		}
+		joint->lowerAngle = b2ClampFloat( b2MinFloat( lower, upper ), -0.99f * B2_PI, 0.99f * B2_PI );
+		joint->upperAngle = b2ClampFloat( b2MaxFloat( lower, upper ), -0.99f * B2_PI, 0.99f * B2_PI );
+		joint->motorSpeed = motorSpeed;
+		joint->maxMotorTorque = maxMotor;
+	}
+}
+
+EMSCRIPTEN_KEEPALIVE
+void update_distance_joint( int handle, float length, int enableSpring, float hertz, float dampingRatio )
+{
+	b2JointSim* sim = wake_joint( handle );
+	if ( sim == NULL || sim->type != b2_distanceJoint )
+	{
+		return;
+	}
+	b2DistanceJoint* joint = &sim->distanceJoint;
+	joint->length = b2ClampFloat( length, B2_LINEAR_SLOP, B2_HUGE );
+	joint->enableSpring = enableSpring != 0;
+	joint->hertz = hertz;
+	joint->dampingRatio = dampingRatio;
+	joint->impulse = 0.0f;
+	joint->lowerImpulse = 0.0f;
+	joint->upperImpulse = 0.0f;
+}
+
+EMSCRIPTEN_KEEPALIVE
+void update_weld_joint( int handle, float linearHertz, float angularHertz, float linearDampingRatio,
+						float angularDampingRatio )
+{
+	b2JointSim* sim = wake_joint( handle );
+	if ( sim == NULL || sim->type != b2_weldJoint )
+	{
+		return;
+	}
+	sim->weldJoint.linearHertz = linearHertz;
+	sim->weldJoint.angularHertz = angularHertz;
+	sim->weldJoint.linearDampingRatio = linearDampingRatio;
+	sim->weldJoint.angularDampingRatio = angularDampingRatio;
 }
 
 EMSCRIPTEN_KEEPALIVE
