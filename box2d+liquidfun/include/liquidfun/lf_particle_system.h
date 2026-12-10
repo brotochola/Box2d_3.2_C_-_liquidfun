@@ -310,6 +310,12 @@ B2_API const uint32_t* lfParticleSystem_GetFlagsBuffer( const lfParticleSystem* 
 // ParticleComponent.tweenToAlpha0). Recomputed every lfParticleSystem_Step
 // by the same pass that ages/expires particles.
 B2_API const float* lfParticleSystem_GetAlphaBuffer( const lfParticleSystem* system );
+// WeedJS: a particle's lifespan, for a save: the seconds it has left, and its whole life (0: it has none; negative: it
+// stays opaque until it dies). Set takes both as the buffers hold them and puts the alpha where the fade stands.
+B2_API const float* lfParticleSystem_GetRemainingLifeBuffer( const lfParticleSystem* system );
+B2_API const float* lfParticleSystem_GetTotalLifeBuffer( const lfParticleSystem* system );
+B2_API void lfParticleSystem_SetParticleLifespan( lfParticleSystem* system, int index, float remainingLife,
+												  float totalLife );
 // WeedJS N-142: the index each particle had at the last ResetOrigins (a new particle: its own), carried through every
 // reorder; whether a reorder happened since; and the reset (every origin its own index, the flag cleared).
 B2_API const int* lfParticleSystem_GetOriginIndexBuffer( const lfParticleSystem* system );

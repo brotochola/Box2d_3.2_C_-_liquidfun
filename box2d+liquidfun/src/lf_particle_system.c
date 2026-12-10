@@ -5141,6 +5141,27 @@ const float* lfParticleSystem_GetAlphaBuffer( const lfParticleSystem* sys )
 	return sys->renderAlpha;
 }
 
+const float* lfParticleSystem_GetRemainingLifeBuffer( const lfParticleSystem* sys )
+{
+	return sys != NULL ? sys->remainingLife : NULL;
+}
+
+const float* lfParticleSystem_GetTotalLifeBuffer( const lfParticleSystem* sys )
+{
+	return sys != NULL ? sys->totalLife : NULL;
+}
+
+void lfParticleSystem_SetParticleLifespan( lfParticleSystem* sys, int index, float remainingLife, float totalLife )
+{
+	if ( sys == NULL || index < 0 || index >= sys->count )
+	{
+		return;
+	}
+	sys->remainingLife[index] = remainingLife;
+	sys->totalLife[index] = totalLife;
+	sys->renderAlpha[index] = totalLife > 0.0f ? remainingLife / totalLife : 1.0f;
+}
+
 const int* lfParticleSystem_GetOriginIndexBuffer( const lfParticleSystem* sys )
 {
 	return sys != NULL ? sys->originIndex : NULL;

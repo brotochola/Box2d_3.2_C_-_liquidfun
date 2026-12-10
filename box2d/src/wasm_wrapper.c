@@ -3629,9 +3629,12 @@ int get_particle_weight_byte_offset( void )
 	return w == NULL ? 0 : (int)( (uintptr_t)w );
 }
 
+/* WeedJS: remainingLife and totalLife are the lifespans as get_particle_remaining_life_byte_offset and
+   get_particle_total_life_byte_offset give them; NULL: no particle has one. */
 EMSCRIPTEN_KEEPALIVE
 int restore_particles( int count, const float* x, const float* y, const float* vx, const float* vy,
-					   const uint32_t* flags, const uint32_t* userData, const uint32_t* color )
+					   const uint32_t* flags, const uint32_t* userData, const uint32_t* color,
+					   const float* remainingLife, const float* totalLife )
 {
 	if ( g_particles == NULL )
 	{
@@ -3660,6 +3663,10 @@ int restore_particles( int count, const float* x, const float* y, const float* v
 		{
 			g_particle_count_value = lfParticleSystem_GetParticleCount( g_particles );
 			return -3;
+		}
+		if ( remainingLife && totalLife )
+		{
+			lfParticleSystem_SetParticleLifespan( g_particles, i, remainingLife[i], totalLife[i] );
 		}
 	}
 	g_particle_count_value = lfParticleSystem_GetParticleCount( g_particles );
@@ -3944,6 +3951,20 @@ int get_particle_alpha_byte_offset( void )
 	}
 	const float* a = lfParticleSystem_GetAlphaBuffer( g_particles );
 	return a == NULL ? 0 : (int)( (uintptr_t)a );
+}
+
+EMSCRIPTEN_KEEPALIVE
+int get_particle_remaining_life_byte_offset( void )
+{
+	const float* life = lfParticleSystem_GetRemainingLifeBuffer( g_particles );
+	return life == NULL ? 0 : (int)( (uintptr_t)life );
+}
+
+EMSCRIPTEN_KEEPALIVE
+int get_particle_total_life_byte_offset( void )
+{
+	const float* life = lfParticleSystem_GetTotalLifeBuffer( g_particles );
+	return life == NULL ? 0 : (int)( (uintptr_t)life );
 }
 
 EMSCRIPTEN_KEEPALIVE
