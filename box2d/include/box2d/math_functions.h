@@ -449,12 +449,12 @@ B2_INLINE float b2UnwindAngle( float radians )
 	B2_VALIDATE( b2AbsFloat( radians ) < 1.0e4f );
 	float x = b2ClampFloat( radians, -1.0e6f, 1.0e6f );
 
-	// Work in doubles. Adding and removing this constant rounds to the nearest integer.
-	// https://stackoverflow.com/questions/17035464/a-fast-method-to-round-a-double-to-a-32-bit-int-explained
+	// Work in doubles. WeedJS: rint, one f64.nearest in WASM and no libc call. Upstream adds and removes the constant
+	// 6755399441055744.0, which rounds to the nearest integer only without -ffast-math: this module is built with it, the
+	// compiler cancelled the two, and every angle came back 0 (N-557).
 	double twoPi = 2.0f * B2_PI;
-	double roundToNearest = 6755399441055744.0;
 	double a = x;
-	double k = ( a / twoPi + roundToNearest ) - roundToNearest;
+	double k = rint( a / twoPi );
 	return (float)( a - k * twoPi );
 }
 
