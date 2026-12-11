@@ -2,6 +2,7 @@
 #include "box2d/box2d.h"
 #include "body.h"
 #include "joint.h"
+#include "pose_publish.h"
 #include "shape.h"
 #include "state_export.h"
 #include "liquidfun/lf_particle_system.h"
@@ -1199,6 +1200,7 @@ static int create_body_internal( uint32_t worldPacked, int type, float x, float 
 
 	g_slots[slot].id = bodyId;
 	g_slots[slot].active = 1;
+	set_pose_slot( slot, 1 );
 	g_slots[slot].shapeType = (uint8_t)shapeType;
 	g_slots[slot].bodyType = (uint8_t)type;
 
@@ -1500,6 +1502,7 @@ int bind_game_buffers( int maxBodies, int maxJoints )
 		*g_rotation_epoch = 1;
 	}
 	b2BindWeedRotationStamps( g_rotation_stamps, g_rotation_epoch, g_rotation_stamp_count );
+	bind_pose_slots( g_state_buffer, maxBodies, g_rotation_stamps );
 	return 1;
 }
 
@@ -1567,6 +1570,7 @@ int create_body( uint32_t worldPacked, int type, float x, float y, float angle, 
 
 	g_slots[slot].id = bodyId;
 	g_slots[slot].active = 1;
+	set_pose_slot( slot, 1 );
 	g_slots[slot].shapeType = (uint8_t)b2_game_shape_none;
 	g_slots[slot].bodyType = (uint8_t)type;
 
@@ -1648,6 +1652,7 @@ int create_body_polygon( uint32_t worldPacked, int type, float x, float y, float
 
 	g_slots[slot].id = bodyId;
 	g_slots[slot].active = 1;
+	set_pose_slot( slot, 1 );
 	g_slots[slot].shapeType = (uint8_t)b2_game_shape_polygon;
 	g_slots[slot].bodyType = (uint8_t)type;
 
@@ -1677,6 +1682,7 @@ void destroy_body( int slot )
 	abandon_wrapper_joints_for_body( g_slots[slot].id );
 	b2DestroyBody( g_slots[slot].id );
 	g_slots[slot].active = 0;
+	set_pose_slot( slot, 0 );
 	g_slots[slot].id = b2_nullBodyId;
 	g_slots[slot].chainId = (b2ChainId){ 0 };
 	write_meta( slot, g_slots[slot].shapeType, 0.0f, 0.0f, b2_game_meta_disabled );

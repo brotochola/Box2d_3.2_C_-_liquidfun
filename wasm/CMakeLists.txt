@@ -50,6 +50,7 @@ endif()
 
 add_executable(box2d_wasm
 	${CMAKE_CURRENT_SOURCE_DIR}/../box2d/src/wasm_wrapper.c
+	${CMAKE_CURRENT_SOURCE_DIR}/../box2d/src/pose_publish.c
 	${CMAKE_CURRENT_SOURCE_DIR}/../box2d+liquidfun/src/lf_particle_system.c
 )
 target_include_directories(box2d_wasm PRIVATE
