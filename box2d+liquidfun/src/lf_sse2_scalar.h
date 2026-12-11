@@ -9,7 +9,6 @@
 // Each function follows Emscripten's own SSE emulation (system/include/compat/xmmintrin.h), which is
 // what the SIMD build runs, so both builds compute the same values:
 //   _mm_min_ps(a, b) = a < b ? a : b and _mm_max_ps(a, b) = a > b ? a : b, lane by lane;
-//   _mm_rsqrt_ss is 1 / sqrt(x), not x86's 12-bit estimate;
 //   _mm_shuffle_ps(a, b, m) takes lanes 0 and 1 from a and lanes 2 and 3 from b.
 // Only the intrinsics lf_particle_system.c calls are here. A new one needs a case in
 // tests/sse2_scalar, which checks every function here against Emscripten's SSE2 on real wasm SIMD.
@@ -42,12 +41,6 @@ static inline void _mm_storeu_ps( float* p, __m128 a )
 static inline __m128 _mm_set1_ps( float x )
 {
 	__m128 r = { { x, x, x, x } };
-	return r;
-}
-
-static inline __m128 _mm_set_ss( float x )
-{
-	__m128 r = { { x, 0.0f, 0.0f, 0.0f } };
 	return r;
 }
 
@@ -108,12 +101,6 @@ static inline __m128 _mm_min_ss( __m128 a, __m128 b )
 static inline __m128 _mm_max_ss( __m128 a, __m128 b )
 {
 	a.f[0] = a.f[0] > b.f[0] ? a.f[0] : b.f[0];
-	return a;
-}
-
-static inline __m128 _mm_rsqrt_ss( __m128 a )
-{
-	a.f[0] = 1.0f / sqrtf( a.f[0] );
 	return a;
 }
 

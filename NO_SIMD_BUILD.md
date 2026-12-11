@@ -25,12 +25,13 @@ Every change to the C code or to the build must keep both builds working. In pra
    - A compile flag that only the SIMD build may have goes in `BOX2D_WASM_SIMD_FLAGS`.
    - Everything that differs between the two builds is in one block near the top of
      `wasm/CMakeLists.txt`.
-3. **SIMD code always comes with its scalar twin, chosen at compile time.** There are three places:
+3. **SIMD code always comes with its scalar twin, chosen at compile time.** These are the places:
 
    | Code | SIMD build | no-SIMD build | When you add SIMD code there |
    |---|---|---|---|
    | Box2D (`box2d/src`: `simd.h`, `contact_solver*.c`, `manifold.c`) | `B2_SIMD_SSE2`, selected by `core.h` | `B2_SIMD_NONE`: Box2D's own scalar code, kept by upstream | Follow upstream's pattern: the SIMD code under `B2_SIMD_SSE2` / `B2_SIMD_AVX2`, the scalar version in the `#else` (as in `b2FindMaxSeparation` in `manifold.c`). |
    | liquidfun-c (`box2d+liquidfun/src/lf_particle_system.c`) | SSE2 intrinsics from `<emmintrin.h>` | the same calls, from `lf_sse2_scalar.h` (plain C) | Write each intrinsic once. A new intrinsic needs a plain C version in `lf_sse2_scalar.h` that follows Emscripten's own emulation (`emsdk/upstream/emscripten/system/include/compat/*mmintrin.h`). It also needs a case in `box2d+liquidfun/tests/sse2_scalar/cases.h`. The no-SIMD build fails without both. |
+   | liquidfun-c's cells and contact search (`lf_cells.c`, `lf_contact_search.c`) | `<wasm_simd128.h>`, under `LF_WASM_LANES` | plain C over the same sorted cells; native builds take it too | The arithmetic of a contact is written in one order in both, and the files turn `-ffast-math` off, so the bits are the same. |
    | The wrapper (`box2d/src/wasm_wrapper.c`) | the `LF_WASM_SSE2` blocks | the plain loop after each block | Every `LF_WASM_SSE2` block needs a plain loop that does the same work. |
 
    Do not use `<wasm_simd128.h>` or `v128_t` directly: that code has no scalar version. If you ever

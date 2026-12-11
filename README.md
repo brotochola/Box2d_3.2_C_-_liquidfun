@@ -19,7 +19,7 @@ The engine compiles to **WebAssembly** with full **SharedArrayBuffer (SAB)** mul
 - [Architecture & Multi-Threading](#architecture--multi-threading)
 - [LiquidFun C Engine Features](#liquidfun-c-engine-features)
   - [Particle Materials & Dynamics](#particle-materials--dynamics)
-  - [Spatial Hashing & Solvers](#spatial-hashing--solvers)
+  - [Spatial Grid & Solvers](#spatial-grid--solvers)
   - [Rigid Body Two-Way Coupling](#rigid-body-two-way-coupling)
 - [Interactive Web Playground](#interactive-web-playground)
   - [Simulation Presets](#simulation-presets)
@@ -122,14 +122,14 @@ The C port implements the full multi-material spectrum from LiquidFun:
 
 ---
 
-### Spatial Hashing & Solvers
+### Spatial Grid & Solvers
 
 The particle pipeline executes a high-speed sub-stepped sequence:
 
 1. **Velocity Integration**: Gravitational acceleration and external forces are applied to particle velocities.
-2. **Spatial Hash Grid ($O(N)$)**:
-   - Particles are mapped into a 2D uniform grid with cell size equal to particle diameter ($2r$).
-   - A $3 \times 3$ cell neighborhood search efficiently identifies interacting candidate pairs.
+2. **Particles Sorted by Cell ($O(N)$)**:
+   - Particles are sorted into a 2D uniform grid with cell size equal to particle diameter ($2r$), so a row of cells is one run of positions in memory.
+   - The $3 \times 3$ cells round a particle are three runs, searched four particles at a time for interacting pairs.
 3. **SPH Density & Weight Accumulation (`ComputeWeight`)**:
    - Computes local particle density proxies from neighbor distance kernels.
 4. **Pressure Relaxation (`SolvePressure`)**:
@@ -206,7 +206,7 @@ The web demo provides an interactive laboratory to test Box2D 3.2 and LiquidFun 
 | **Zero-Copy SharedArrayBuffer** | Fixed-size WASM heap that never grows, mapped directly to worker TypedArrays. The lab build links 128 MB; the WeedJS build imports its memory and sizes it per scene (16 MB to 2 GB) with `weedjs/weed_pre.js`. | Completely eliminated `postMessage` structural cloning latency (0ms transfer overhead). |
 | **WASM SIMD128 Vectorization** | Compiled with `-msimd128 -msse2 -ffast-math -fno-trapping-math -flto=full`. | LLVM SIMD auto-vectorization across particle position and velocity integration arrays. |
 | **Contact Buffer Pre-allocation** | Pre-allocated `particleContactCapacity = 8 * maxParticles` at system creation. | Eliminated runtime `realloc()` memory locks during sudden fluid compression spikes. |
-| **Spatial Grid Reuse** | Retained spatial hash cell tables across intermediate sub-steps. | Reduced spatial hash rebuild overhead by **50%** per frame with zero collision accuracy regression. |
+| **Spatial Grid Reuse** | The particles stay sorted by cell across intermediate sub-steps. | Reduced grid rebuild overhead by **50%** per frame with zero collision accuracy regression. |
 
 ---
 
@@ -436,7 +436,9 @@ Box2d_3.2_C_-_liquidfun/
 │   ├── include/liquidfun/
 │   │   └── lf_particle_system.h       # LiquidFun C Public API
 │   ├── src/
-│   │   ├── lf_particle_system.c       # SPH solvers, spatial hash, springs, groups
+│   │   ├── lf_particle_system.c       # SPH solvers, springs, groups
+│   │   ├── lf_cells.c                 # Particles sorted by grid cell, and the walk of a box's cells
+│   │   ├── lf_contact_search.c        # Particle contacts over the sorted cells, four at a time
 │   │   └── lf_sse2_scalar.h           # Plain C SSE2 intrinsics for the no-SIMD build
 │   ├── tests/sse2_scalar/             # Checks lf_sse2_scalar.h against SSE2 on wasm SIMD
 │   └── examples/                      # Standalone native C demos

@@ -19,7 +19,7 @@
 //    (velocity + linearSlop) then integrate. No PBD. Box2D 3 has no
 //    ComputeDistance; liquidfun-c re-derives the per-shape signed distance
 //    (closest face when inside) and uses b2Shape_RayCast for CCD.
-//  - Indices in contacts/pairs/grid are uint16 (cap 65535, empty 0xFFFF).
+//  - Particle indices in contacts, pairs and cells are uint16 (cap 65535).
 
 #ifndef LF_PARTICLE_SYSTEM_H
 #define LF_PARTICLE_SYSTEM_H
@@ -66,9 +66,8 @@ typedef enum lfParticleGroupFlag
 	lf_particleGroupInternalMask = lf_particleGroupWillBeDestroyed | lf_particleGroupNeedsUpdateDepth,
 } lfParticleGroupFlag;
 
-// Hard cap: uint16 indices, empty sentinel 0xFFFF, live 0..65534.
+// Hard cap: uint16 indices, and uint16 ends of the sorted cells (lf_cells.h).
 #define LF_MAX_PARTICLES 65535
-#define LF_EMPTY_PARTICLE ( (uint16_t)0xFFFF )
 
 // Dense group slot. -1 means "no group".
 typedef int32_t lfParticleGroupId;

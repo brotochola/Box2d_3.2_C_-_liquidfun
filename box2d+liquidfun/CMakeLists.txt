@@ -16,6 +16,8 @@ set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../box2d ${CMAKE_CURRENT_BINARY_DIR}/box2d)
 
 add_library(liquidfun-c STATIC
+	src/lf_cells.c
+	src/lf_contact_search.c
 	src/lf_particle_system.c
 )
 target_include_directories(liquidfun-c PUBLIC include)

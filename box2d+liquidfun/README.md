@@ -73,7 +73,7 @@ views stable; particle creation returns `-1` when the cap is reached.
   unión y división de grupos, además de duración de vida y desvanecimiento
   opcional.
 - Colisión y acoplamiento bidireccional con shapes de Box2D vía API pública.
-- Grid espacial por hashing, consultas de partículas por AABB/raycast y
+- Partículas ordenadas por celda de una grilla, consultas de partículas por AABB/raycast y
   contactos partícula-cuerpo con impulsos aplicados a los cuerpos.
 - Búsqueda paralela de contactos partícula-partícula mediante el scheduler
   compartido de Box2D, con SIMD en las rutas compatibles.

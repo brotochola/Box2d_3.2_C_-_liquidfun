@@ -22,7 +22,7 @@
 // reorder called from outside added, and the reorder's longest occurrence; with a negative reorder value the reorder runs
 // inside the step (where WeedJS runs it) and its own time comes from b2Profile.reorder.
 // --weed 1 (WeedJS E-325): crowd.c's weed mode, the crowd made and stepped through the WeedJS glue (step_world, with its
-// sleep paint and moved-body export): links wasm_wrapper.c and lf_particle_system.c of the build's checkout with the
+// sleep paint and moved-body export): links wasm_wrapper.c and LiquidFun's sources of the build's checkout with the
 // harness. The summary adds the glue's numbers (b2World_Step's own time, the glue's time around it, the paint's and the
 // export's own times, moved bodies a step, bodies that fell asleep) and the weedHash of every run, which must be the same
 // in every build that claims the same exports. --idle P and --fast K (weed mode): crowd.c's idle and fast.
@@ -73,11 +73,12 @@ function link(build, index) {
   // Weed mode: the glue of the build's checkout (crowd.c includes wasm_wrapper.c) and LiquidFun beside it, built as the
   // release library is (NDEBUG: no asserts, whose handler the library leaves out).
   const checkout = path.join(build, '..');
+  const liquidFun = path.join(checkout, 'box2d+liquidfun', 'src');
   const posePublish = path.join(checkout, 'box2d', 'src', 'pose_publish.c'); // none in a checkout from before W15
   const weed = opt.weed
     ? [
         '-DCROWD_WEED', '-DNDEBUG', '-I', path.join(checkout, 'box2d', 'src'), '-I', path.join(checkout, 'box2d+liquidfun', 'include'),
-        path.join(checkout, 'box2d+liquidfun', 'src', 'lf_particle_system.c'),
+        ...fs.readdirSync(liquidFun).filter((name) => name.endsWith('.c')).map((name) => path.join(liquidFun, name)),
         ...(fs.existsSync(posePublish) ? [posePublish] : []),
       ]
     : [];

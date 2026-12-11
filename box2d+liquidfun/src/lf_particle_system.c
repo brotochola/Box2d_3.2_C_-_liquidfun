@@ -8,6 +8,9 @@
 
 #include "liquidfun/lf_particle_system.h"
 
+#include "lf_cells.h"
+#include "lf_contact_search.h"
+
 #include "box2d/constants.h"
 #include "physics_world.h"
 #include "scheduler.h"
@@ -277,13 +280,6 @@ static void lfParallelFor( lfParallelForCallback* callback, int itemCount, int m
 // Internal types
 // ------------------------------------------------------------------------
 
-typedef struct lfParticleContact
-{
-	uint16_t a, b; // a < b, indices into the particle buffers
-	b2Vec2 normal; // unit vector pointing from particle a to particle b
-	float weight;  // 1 - distance / diameter, in (0, 1]
-} lfParticleContact;
-
 typedef struct lfBodyContact
 {
 	uint16_t index;	  // particle index
@@ -375,19 +371,7 @@ struct lfParticleSystem
 	int groupCount;
 	int groupCapacity;
 
-	// Spatial hash grid, rebuilt every sub-step. cellSize == diameter, so a
-	// 3x3 neighborhood around a particle's cell is always enough to find
-	// every other particle within `diameter` of it.
-	int hashSize; // power of two, sized from live count (not capacity)
-	uint16_t* cellHead;
-	uint16_t* next; // parallel to position/velocity/weight/flags, size == capacity
-	// Cached GetCell(position[i]) from the last BuildGrid this sub-step - pure
-	// scratch, fully overwritten every BuildGrid call (no need to keep in sync
-	// across SolveZombie's order-preserving compact). Avoids recomputing floorf/mul for
-	// the same particle in FindParticleContacts / ForEachParticleNearShape /
-	// SolveBarrier's inner grid walk.
-	int* cellX;
-	int* cellY;
+	lfCells cells; // the particles by cell, sorted every sub-step; room for `capacity`
 	uint32_t flagOr;  // OR of all particle flags; skip unused solvers
 	uint32_t allGroupFlags; // OR of alive groupFlags
 	bool hasShapeGroups; // any elastic/spring group alive
@@ -402,9 +386,7 @@ struct lfParticleSystem
 	// Per-block scratch for parallel FindParticleContacts. Steal still assigns
 	// unique blocks; merge concatenates by block index so contact order matches
 	// the serial i=0..n walk (not which pthread finished first).
-	lfParticleContact* contactBucket[LF_CONTACT_MAX_BLOCKS];
-	int contactBucketCount[LF_CONTACT_MAX_BLOCKS];
-	int contactBucketCap[LF_CONTACT_MAX_BLOCKS];
+	lfContactList contactBucket[LF_CONTACT_MAX_BLOCKS];
 	int contactBlockSize;
 	// SolveStaticPressure scratch: indices into particleContacts that qualify
 	// (either endpoint flagged lf_staticPressureParticle), compacted once per
@@ -487,45 +469,6 @@ static int NextPow2( int x )
 	return p;
 }
 
-static uint32_t HashCell( int ix, int iy, int hashSize )
-{
-	uint32_t h = ( (uint32_t)ix * 92837111u ) ^ ( (uint32_t)iy * 689287499u );
-	return h & (uint32_t)( hashSize - 1 );
-}
-
-static inline uint16_t GetNeighborBuckets( int ix, int iy, int hashSize, uint32_t buckets[9] )
-{
-	int index = 0;
-	for ( int dy = -1; dy <= 1; dy++ )
-	{
-		for ( int dx = -1; dx <= 1; dx++ )
-		{
-			buckets[index++] = HashCell( ix + dx, iy + dy, hashSize );
-		}
-	}
-
-	// With these hash multipliers and power-of-two sizes, only diagonal neighbor
-	// offsets can alias. Mark both queries so only those candidates need a cell check.
-	uint16_t aliasMask = 0;
-	if ( buckets[0] == buckets[4] ) aliasMask |= ( 1u << 0 ) | ( 1u << 4 );
-	if ( buckets[0] == buckets[8] ) aliasMask |= ( 1u << 0 ) | ( 1u << 8 );
-	if ( buckets[1] == buckets[3] ) aliasMask |= ( 1u << 1 ) | ( 1u << 3 );
-	if ( buckets[1] == buckets[5] ) aliasMask |= ( 1u << 1 ) | ( 1u << 5 );
-	if ( buckets[2] == buckets[4] ) aliasMask |= ( 1u << 2 ) | ( 1u << 4 );
-	if ( buckets[2] == buckets[6] ) aliasMask |= ( 1u << 2 ) | ( 1u << 6 );
-	if ( buckets[3] == buckets[7] ) aliasMask |= ( 1u << 3 ) | ( 1u << 7 );
-	if ( buckets[4] == buckets[6] ) aliasMask |= ( 1u << 4 ) | ( 1u << 6 );
-	if ( buckets[4] == buckets[8] ) aliasMask |= ( 1u << 4 ) | ( 1u << 8 );
-	if ( buckets[5] == buckets[7] ) aliasMask |= ( 1u << 5 ) | ( 1u << 7 );
-	return aliasMask;
-}
-
-static void GetCell( const lfParticleSystem* sys, b2Vec2 p, int* ix, int* iy )
-{
-	*ix = (int)floorf( p.x * sys->invDiameter );
-	*iy = (int)floorf( p.y * sys->invDiameter );
-}
-
 static b2Vec2 RotateOffset( float c, float s, b2Vec2 q )
 {
 	return ( b2Vec2 ){ c * q.x - s * q.y, s * q.x + c * q.y };
@@ -536,10 +479,6 @@ static bool GroupIsValid( const lfParticleSystem* sys, lfParticleGroupId groupId
 	return groupId >= 0 && groupId < sys->groupCount && sys->groups[groupId].alive;
 }
 
-// Forward decl - defined with the rest of the spatial hash grid machinery
-// further down; CapturePairs runs at group-create time, not sub-step time,
-// but reuses the same grid buffers (see comment below).
-static void EnsureHashForCount( lfParticleSystem* sys );
 static void RotateBuffer( lfParticleSystem* sys, int start, int mid, int end );
 static bool EnsurePairCapacity( lfParticleSystem* sys, int minCapacity );
 
@@ -548,68 +487,36 @@ static void CapturePairs( lfParticleSystem* sys, int start, int n )
 	float maxDist = sys->diameter * 1.5f;
 	float maxDistSqr = maxDist * maxDist;
 
-	// Grid-accelerated instead of all-pairs O(n^2): pre-existing particles are
-	// never pair candidates here (only [start, start+n) pairs with itself), so
-	// build a scratch grid over just the new range, reusing the same
-	// cellHead/next/cellX/cellY buffers the per-step BuildGrid uses. Safe to
-	// clobber: this only runs at group-create time (WASM exports drain
-	// commands before b2World_Step/lfParticleSystem_Step each frame), and
-	// nothing reads grid state until the next real BuildGrid rebuilds it in
-	// full anyway. maxDist here (1.5x diameter) exceeds one cell (cellSize ==
-	// diameter), so the neighborhood must be 5x5 (+/-2), not
-	// FindParticleContacts's 3x3 (which relies on searchRadius <= cellSize).
-	EnsureHashForCount( sys );
-	if ( sys->cellHead == NULL || sys->hashSize < 1 )
-	{
-		return;
-	}
-	memset( sys->cellHead, 0xFF, (size_t)sys->hashSize * sizeof( uint16_t ) );
-	for ( int i = start; i < start + n; i++ )
-	{
-		int ix, iy;
-		GetCell( sys, ( (b2Vec2){ sys->posX[i], sys->posY[i] } ), &ix, &iy );
-		sys->cellX[i] = ix;
-		sys->cellY[i] = iy;
-		uint32_t cell = HashCell( ix, iy, sys->hashSize );
-		sys->next[i] = sys->cellHead[cell];
-		sys->cellHead[cell] = (uint16_t)i;
-	}
+	// Only the new particles pair with each other, so only they are sorted: this runs when a group is made, between steps,
+	// and nothing reads the cells before the next step sorts them again. The box round a particle is two cells wide each
+	// way, for maxDist is more than one.
+	lfCells_Sort( &sys->cells, sys->posX, sys->posY, start, n, sys->invDiameter );
+	const float reach = 2.0f * sys->diameter;
 
 	for ( int i = start; i < start + n; i++ )
 	{
-		int ix = sys->cellX[i];
-		int iy = sys->cellY[i];
-		for ( int dy = -2; dy <= 2; dy++ )
+		const b2Vec2 p = { sys->posX[i], sys->posY[i] };
+		lfCellWalk walk = lfCells_Walk( &sys->cells, p.x - reach, p.y - reach, p.x + reach, p.y + reach );
+		for ( int j; ( j = lfCells_Next( &sys->cells, &walk ) ) >= 0; )
 		{
-			for ( int dx = -2; dx <= 2; dx++ )
+			if ( j <= i )
 			{
-				uint32_t cell = HashCell( ix + dx, iy + dy, sys->hashSize );
-				for ( uint16_t j = sys->cellHead[cell]; j != LF_EMPTY_PARTICLE; j = sys->next[j] )
+				continue; // each unordered pair is only added once, from the lower index
+			}
+			b2Vec2 delta = b2Sub( ( (b2Vec2){ sys->posX[j], sys->posY[j] } ), p );
+			float distSqr = b2LengthSquared( delta );
+			if ( distSqr < maxDistSqr && distSqr > 1e-9f )
+			{
+				if ( !EnsurePairCapacity( sys, sys->pairCount + 1 ) )
 				{
-					if ( sys->cellX[j] != ix + dx || sys->cellY[j] != iy + dy )
-					{
-						continue; // hash collision from a different cell
-					}
-					if ( (int)j <= i )
-					{
-						continue; // each unordered pair is only added once, from the lower index
-					}
-					b2Vec2 delta = b2Sub( ( (b2Vec2){ sys->posX[j], sys->posY[j] } ), ( (b2Vec2){ sys->posX[i], sys->posY[i] } ) );
-					float distSqr = b2LengthSquared( delta );
-					if ( distSqr < maxDistSqr && distSqr > 1e-9f )
-					{
-						if ( !EnsurePairCapacity( sys, sys->pairCount + 1 ) )
-						{
-							continue;
-						}
-						lfParticlePair* p = &sys->pairs[sys->pairCount++];
-						p->a = (uint16_t)i;
-						p->b = (uint16_t)j;
-						p->flags = ( sys->flags[i] | sys->flags[j] ) & LF_PAIR_CAPTURE_FLAGS;
-						p->distance = sqrtf( distSqr );
-						p->strength = sys->def.springStrength;
-					}
+					continue;
 				}
+				lfParticlePair* pair = &sys->pairs[sys->pairCount++];
+				pair->a = (uint16_t)i;
+				pair->b = (uint16_t)j;
+				pair->flags = ( sys->flags[i] | sys->flags[j] ) & LF_PAIR_CAPTURE_FLAGS;
+				pair->distance = sqrtf( distSqr );
+				pair->strength = sys->def.springStrength;
 			}
 		}
 	}
@@ -713,9 +620,7 @@ static bool EnsureCapacity( lfParticleSystem* sys, int minCapacity )
 	ok = ok && LfReallocAssign( (void**)&sys->velY, (size_t)newCapacity * sizeof( float ) );
 	ok = ok && LfReallocAssign( (void**)&sys->weight, (size_t)newCapacity * sizeof( float ) );
 	ok = ok && LfReallocAssign( (void**)&sys->flags, (size_t)newCapacity * sizeof( uint32_t ) );
-	ok = ok && LfReallocAssign( (void**)&sys->next, (size_t)newCapacity * sizeof( uint16_t ) );
-	ok = ok && LfReallocAssign( (void**)&sys->cellX, (size_t)newCapacity * sizeof( int ) );
-	ok = ok && LfReallocAssign( (void**)&sys->cellY, (size_t)newCapacity * sizeof( int ) );
+	ok = ok && lfCells_Reserve( &sys->cells, newCapacity );
 	ok = ok && LfReallocAssign( (void**)&sys->groupIndex, (size_t)newCapacity * sizeof( int ) );
 	ok = ok && LfReallocAssign( (void**)&sys->restOffset, (size_t)newCapacity * sizeof( b2Vec2 ) );
 	ok = ok && LfReallocAssign( (void**)&sys->force, (size_t)newCapacity * sizeof( b2Vec2 ) );
@@ -804,9 +709,7 @@ lfParticleSystem* lfParticleSystem_Create( b2WorldId worldId, const lfParticleSy
 		sys->velY = (float*)malloc( (size_t)hint * sizeof( float ) );
 		sys->weight = (float*)malloc( (size_t)hint * sizeof( float ) );
 		sys->flags = (uint32_t*)malloc( (size_t)hint * sizeof( uint32_t ) );
-		sys->next = (uint16_t*)malloc( (size_t)hint * sizeof( uint16_t ) );
-		sys->cellX = (int*)malloc( (size_t)hint * sizeof( int ) );
-		sys->cellY = (int*)malloc( (size_t)hint * sizeof( int ) );
+		lfCells_Reserve( &sys->cells, hint );
 		sys->groupIndex = (int*)malloc( (size_t)hint * sizeof( int ) );
 		sys->restOffset = (b2Vec2*)malloc( (size_t)hint * sizeof( b2Vec2 ) );
 		sys->force = (b2Vec2*)calloc( (size_t)hint, sizeof( b2Vec2 ) );
@@ -823,8 +726,6 @@ lfParticleSystem* lfParticleSystem_Create( b2WorldId worldId, const lfParticleSy
 		sys->staticPressureAccum = (float*)calloc( (size_t)hint, sizeof( float ) );
 		sys->accumulation2 = (b2Vec2*)calloc( (size_t)hint, sizeof( b2Vec2 ) );
 		sys->capacity = hint;
-		sys->hashSize = 64;
-		sys->cellHead = (uint16_t*)malloc( (size_t)sys->hashSize * sizeof( uint16_t ) );
 	}
 	else
 	{
@@ -862,9 +763,7 @@ void lfParticleSystem_Destroy( lfParticleSystem* sys )
 	free( sys->velY );
 	free( sys->weight );
 	free( sys->flags );
-	free( sys->next );
-	free( sys->cellX );
-	free( sys->cellY );
+	lfCells_Free( &sys->cells );
 	free( sys->groupIndex );
 	free( sys->restOffset );
 	free( sys->force );
@@ -881,13 +780,12 @@ void lfParticleSystem_Destroy( lfParticleSystem* sys )
 	free( sys->staticPressureAccum );
 	free( sys->accumulation2 );
 	free( sys->groups );
-	free( sys->cellHead );
 	free( sys->particleContacts );
 	free( sys->staticPressureContactIndices );
 	free( sys->bodyContacts );
 	for ( int w = 0; w < LF_CONTACT_MAX_BLOCKS; w++ )
 	{
-		free( sys->contactBucket[w] );
+		free( sys->contactBucket[w].at );
 	}
 	free( sys->queryShapes );
 	free( sys->pairs );
@@ -2198,264 +2096,75 @@ static void SolveZombie( lfParticleSystem* sys )
 }
 
 // ------------------------------------------------------------------------
-// Spatial hash grid + particle/particle contact detection
+// Particles by cell + particle/particle contact detection
 // ------------------------------------------------------------------------
 
-static void EnsureHashForCount( lfParticleSystem* sys )
+static void SortCells( lfParticleSystem* sys )
 {
-	int n = sys->count * 2;
-	if ( n < 64 )
-	{
-		n = 64;
-	}
-	int desired = NextPow2( n );
-	if ( desired == sys->hashSize && sys->cellHead != NULL )
-	{
-		return;
-	}
-	uint16_t* nextHead = (uint16_t*)realloc( sys->cellHead, (size_t)desired * sizeof( uint16_t ) );
-	if ( nextHead == NULL )
-	{
-		return;
-	}
-	sys->cellHead = nextHead;
-	sys->hashSize = desired;
-}
-
-static void BuildGrid( lfParticleSystem* sys )
-{
-	EnsureHashForCount( sys );
-	if ( sys->cellHead == NULL || sys->hashSize < 1 )
-	{
-		return;
-	}
-	memset( sys->cellHead, 0xFF, (size_t)sys->hashSize * sizeof( uint16_t ) );
-	for ( int i = 0; i < sys->count; i++ )
-	{
-		int ix, iy;
-		GetCell( sys, ( (b2Vec2){ sys->posX[i], sys->posY[i] } ), &ix, &iy );
-		sys->cellX[i] = ix;
-		sys->cellY[i] = iy;
-		uint32_t cell = HashCell( ix, iy, sys->hashSize );
-		sys->next[i] = sys->cellHead[cell];
-		sys->cellHead[cell] = (uint16_t)i;
-	}
-}
-
-static float lfInvSqrt( float x )
-{
-	float inv = _mm_cvtss_f32( _mm_rsqrt_ss( _mm_set_ss( x ) ) );
-	return inv * ( 1.5f - 0.5f * x * inv * inv );
-}
-
-static void GrowParticleContactCap( lfParticleSystem* sys, int need )
-{
-	if ( need <= sys->particleContactCapacity )
-	{
-		return;
-	}
-	int cap = sys->particleContactCapacity < 1024 ? 1024 : sys->particleContactCapacity;
-	while ( cap < need )
-	{
-		cap *= 2;
-	}
-	lfParticleContact* nextContacts =
-		(lfParticleContact*)realloc( sys->particleContacts, (size_t)cap * sizeof( lfParticleContact ) );
-	if ( nextContacts == NULL )
-	{
-		return;
-	}
-	int* nextIndices = (int*)realloc( sys->staticPressureContactIndices, (size_t)cap * sizeof( int ) );
-	if ( nextIndices == NULL )
-	{
-		sys->particleContacts = nextContacts;
-		return;
-	}
-	sys->particleContacts = nextContacts;
-	sys->staticPressureContactIndices = nextIndices;
-	sys->particleContactCapacity = cap;
-}
-
-static void PushParticleContact( lfParticleSystem* sys, int a, int b, b2Vec2 normal, float weight )
-{
-	GrowParticleContactCap( sys, sys->particleContactCount + 1 );
-	if ( sys->particleContacts == NULL || sys->particleContactCount >= sys->particleContactCapacity )
-	{
-		return;
-	}
-	lfParticleContact* c = &sys->particleContacts[sys->particleContactCount++];
-	c->a = (uint16_t)a;
-	c->b = (uint16_t)b;
-	c->normal = normal;
-	c->weight = weight;
-}
-
-static void PushContactBucket( lfParticleSystem* sys, int blockIndex, int a, int b, b2Vec2 normal, float weight )
-{
-	int* count = &sys->contactBucketCount[blockIndex];
-	int* cap = &sys->contactBucketCap[blockIndex];
-	if ( *count == *cap )
-	{
-		int next = *cap < 256 ? 256 : *cap * 2;
-		lfParticleContact* grown =
-			(lfParticleContact*)realloc( sys->contactBucket[blockIndex], (size_t)next * sizeof( lfParticleContact ) );
-		if ( grown == NULL )
-		{
-			return;
-		}
-		sys->contactBucket[blockIndex] = grown;
-		*cap = next;
-	}
-	lfParticleContact* c = &sys->contactBucket[blockIndex][( *count )++];
-	c->a = (uint16_t)a;
-	c->b = (uint16_t)b;
-	c->normal = normal;
-	c->weight = weight;
+	lfCells_Sort( &sys->cells, sys->posX, sys->posY, 0, sys->count, sys->invDiameter );
 }
 
 static void FindContactsRange( int start, int end, int workerIndex, void* context )
 {
 	(void)workerIndex;
 	lfParticleSystem* sys = (lfParticleSystem*)context;
-	const float squaredDiameter = sys->diameter * sys->diameter;
-	const float invDiameter = sys->invDiameter;
-	const float* posX = sys->posX;
-	const float* posY = sys->posY;
-	const int blockSize = sys->contactBlockSize;
-	const int blockIndex = blockSize > 0 ? start / blockSize : 0;
-
-	for ( int i = start; i < end; i++ )
-	{
-		int ix = sys->cellX[i];
-		int iy = sys->cellY[i];
-		uint32_t buckets[9];
-		uint16_t aliasMask = GetNeighborBuckets( ix, iy, sys->hashSize, buckets );
-		int index = 0;
-		for ( int dy = -1; dy <= 1; dy++ )
-		{
-			for ( int dx = -1; dx <= 1; dx++, index++ )
-			{
-				uint32_t bucket = buckets[index];
-				uint16_t head = sys->cellHead[bucket];
-				if ( head == LF_EMPTY_PARTICLE )
-				{
-					continue;
-				}
-				int filterCell = ( aliasMask & (uint16_t)( 1u << index ) ) != 0;
-				for ( uint16_t j = head; j != LF_EMPTY_PARTICLE; j = sys->next[j] )
-				{
-					if ( filterCell && ( sys->cellX[j] != ix + dx || sys->cellY[j] != iy + dy ) )
-					{
-						continue;
-					}
-					if ( (int)j <= i )
-					{
-						continue;
-					}
-					float ddx = posX[j] - posX[i];
-					float ddy = posY[j] - posY[i];
-					float distSqr = ddx * ddx + ddy * ddy;
-					if ( distSqr < squaredDiameter && distSqr > 1e-9f )
-					{
-						float invD = lfInvSqrt( distSqr );
-						b2Vec2 normal = { ddx * invD, ddy * invD };
-						float weight = 1.0f - distSqr * invD * invDiameter;
-						PushContactBucket( sys, blockIndex, i, (int)j, normal, weight );
-					}
-				}
-			}
-		}
-	}
+	lfContactList* bucket = &sys->contactBucket[start / sys->contactBlockSize];
+	// A copy of its own: the other workers' lists are on the same cache line.
+	lfContactList list = { bucket->at, 0, bucket->capacity };
+	lfFindContacts( &sys->cells, sys->posX, sys->posY, sys->diameter, start, end, &list );
+	*bucket = list;
 }
 
-static void MergeContactBuckets( lfParticleSystem* sys, int blockCount )
+static void MergeContactBuckets( lfParticleSystem* sys, int blockCount, lfContactList* list )
 {
 	int total = 0;
 	for ( int w = 0; w < blockCount; w++ )
 	{
-		total += sys->contactBucketCount[w];
+		total += sys->contactBucket[w].count;
 	}
-	GrowParticleContactCap( sys, total );
-	sys->particleContactCount = 0;
+	if ( !lfContactList_Reserve( list, total ) )
+	{
+		return;
+	}
 	for ( int w = 0; w < blockCount; w++ )
 	{
-		int n = sys->contactBucketCount[w];
-		if ( n <= 0 )
+		const lfContactList* bucket = &sys->contactBucket[w];
+		if ( bucket->count > 0 )
 		{
-			continue;
+			memcpy( list->at + list->count, bucket->at, (size_t)bucket->count * sizeof( lfParticleContact ) );
+			list->count += bucket->count;
 		}
-		memcpy( sys->particleContacts + sys->particleContactCount, sys->contactBucket[w],
-				(size_t)n * sizeof( lfParticleContact ) );
-		sys->particleContactCount += n;
 	}
 }
 
 static void FindParticleContacts( lfParticleSystem* sys )
 {
-	sys->particleContactCount = 0;
-	const int n = sys->count;
+	const int n = sys->cells.count;
+	lfContactList list = { sys->particleContacts, 0, sys->particleContactCapacity };
 	if ( n < LF_CONTACT_PARALLEL_MIN || g_lfWorkerCount <= 1 || g_lfEnqueue == NULL )
 	{
-		const float squaredDiameter = sys->diameter * sys->diameter;
-		const float invDiameter = sys->invDiameter;
-		const float* posX = sys->posX;
-		const float* posY = sys->posY;
-		for ( int i = 0; i < n; i++ )
-		{
-			int ix = sys->cellX[i];
-			int iy = sys->cellY[i];
-			uint32_t buckets[9];
-			uint16_t aliasMask = GetNeighborBuckets( ix, iy, sys->hashSize, buckets );
-			int index = 0;
-			for ( int dy = -1; dy <= 1; dy++ )
-			{
-				for ( int dx = -1; dx <= 1; dx++, index++ )
-				{
-					uint32_t bucket = buckets[index];
-					uint16_t head = sys->cellHead[bucket];
-					if ( head == LF_EMPTY_PARTICLE )
-					{
-						continue;
-					}
-					int filterCell = ( aliasMask & (uint16_t)( 1u << index ) ) != 0;
-					for ( uint16_t j = head; j != LF_EMPTY_PARTICLE; j = sys->next[j] )
-					{
-						if ( filterCell && ( sys->cellX[j] != ix + dx || sys->cellY[j] != iy + dy ) )
-						{
-							continue;
-						}
-						if ( (int)j <= i )
-						{
-							continue;
-						}
-						float ddx = posX[j] - posX[i];
-						float ddy = posY[j] - posY[i];
-						float distSqr = ddx * ddx + ddy * ddy;
-						if ( distSqr < squaredDiameter && distSqr > 1e-9f )
-						{
-							float invD = lfInvSqrt( distSqr );
-							b2Vec2 normal = { ddx * invD, ddy * invD };
-							float weight = 1.0f - distSqr * invD * invDiameter;
-							PushParticleContact( sys, i, j, normal, weight );
-						}
-					}
-				}
-			}
-		}
-		return;
+		lfFindContacts( &sys->cells, sys->posX, sys->posY, sys->diameter, 0, n, &list );
 	}
-
-	int blockSize;
-	int blockCount;
-	lfParallelForPlan( n, LF_CONTACT_MIN_RANGE, &blockSize, &blockCount );
-	sys->contactBlockSize = blockSize;
-	for ( int w = 0; w < blockCount; w++ )
+	else
 	{
-		sys->contactBucketCount[w] = 0;
+		int blockCount;
+		lfParallelForPlan( n, LF_CONTACT_MIN_RANGE, &sys->contactBlockSize, &blockCount );
+		lfParallelFor( &FindContactsRange, n, LF_CONTACT_MIN_RANGE, sys );
+		MergeContactBuckets( sys, blockCount, &list );
 	}
-	lfParallelFor( &FindContactsRange, n, LF_CONTACT_MIN_RANGE, sys );
-	MergeContactBuckets( sys, blockCount );
-	sys->contactBlockSize = 0;
+	sys->particleContacts = list.at;
+	sys->particleContactCount = list.count;
+	if ( list.capacity > sys->particleContactCapacity )
+	{
+		if ( LfReallocAssign( (void**)&sys->staticPressureContactIndices, (size_t)list.capacity * sizeof( int ) ) )
+		{
+			sys->particleContactCapacity = list.capacity;
+		}
+		else
+		{
+			sys->particleContactCount = sys->particleContactCapacity;
+		}
+	}
 }
 
 // ------------------------------------------------------------------------
@@ -2751,24 +2460,10 @@ static void ForEachParticleNearShape( lfParticleSystem* sys, b2ShapeId shapeId, 
 	sa.upperBound.x += pad;
 	sa.upperBound.y += pad;
 
-	int ix0, iy0, ix1, iy1;
-	GetCell( sys, sa.lowerBound, &ix0, &iy0 );
-	GetCell( sys, sa.upperBound, &ix1, &iy1 );
-
-	for ( int iy = iy0; iy <= iy1; iy++ )
+	lfCellWalk walk = lfCells_Walk( &sys->cells, sa.lowerBound.x, sa.lowerBound.y, sa.upperBound.x, sa.upperBound.y );
+	for ( int i; ( i = lfCells_Next( &sys->cells, &walk ) ) >= 0; )
 	{
-		for ( int ix = ix0; ix <= ix1; ix++ )
-		{
-			uint32_t cell = HashCell( ix, iy, sys->hashSize );
-			for ( uint16_t j = sys->cellHead[cell]; j != LF_EMPTY_PARTICLE; j = sys->next[j] )
-			{
-				if ( sys->cellX[j] != ix || sys->cellY[j] != iy )
-				{
-					continue;
-				}
-				fn( sys, (int)j, shapeId );
-			}
-		}
+		fn( sys, i, shapeId );
 	}
 }
 
@@ -3208,49 +2903,29 @@ static void SolveBarrier( lfParticleSystem* sys, float dt )
 		b2Vec2 pba = b2Sub( pb, pa );
 		b2Vec2 vba = b2Sub( vb, va );
 
-		b2AABB aabb;
-		aabb.lowerBound.x = fminf( pa.x, pb.x ) - pad;
-		aabb.lowerBound.y = fminf( pa.y, pb.y ) - pad;
-		aabb.upperBound.x = fmaxf( pa.x, pb.x ) + pad;
-		aabb.upperBound.y = fmaxf( pa.y, pb.y ) + pad;
-
-		int ix0, iy0, ix1, iy1;
-		GetCell( sys, aabb.lowerBound, &ix0, &iy0 );
-		GetCell( sys, aabb.upperBound, &ix1, &iy1 );
-
-		for ( int iy = iy0; iy <= iy1; iy++ )
+		lfCellWalk walk = lfCells_Walk( &sys->cells, fminf( pa.x, pb.x ) - pad, fminf( pa.y, pb.y ) - pad,
+										fmaxf( pa.x, pb.x ) + pad, fmaxf( pa.y, pb.y ) + pad );
+		for ( int c; ( c = lfCells_Next( &sys->cells, &walk ) ) >= 0; )
 		{
-			for ( int ix = ix0; ix <= ix1; ix++ )
+			if ( c == a || c == b || ( sys->flags[c] & lf_wallParticle ) )
 			{
-				uint32_t cell = HashCell( ix, iy, sys->hashSize );
-				for ( uint16_t jc = sys->cellHead[cell]; jc != LF_EMPTY_PARTICLE; jc = sys->next[jc] )
-				{
-					int c = (int)jc;
-					if ( sys->cellX[c] != ix || sys->cellY[c] != iy )
-					{
-						continue;
-					}
-					if ( c == a || c == b || ( sys->flags[c] & lf_wallParticle ) )
-					{
-						continue;
-					}
-
-					b2Vec2 pc = ( (b2Vec2){ sys->posX[c], sys->posY[c] } );
-					b2Vec2 vc = ( (b2Vec2){ sys->velX[c], sys->velY[c] } );
-					b2Vec2 pca = b2Sub( pc, pa );
-					b2Vec2 vca = b2Sub( vc, va );
-					float e2 = b2Cross( vba, vca );
-					float e1 = b2Cross( pba, vca ) - b2Cross( pca, vba );
-					float e0 = b2Cross( pba, pca );
-					float s;
-					if ( !BarrierCrossing( e0, e1, e2, tmax, pba, vba, pca, vca, &s ) )
-					{
-						continue;
-					}
-					b2Vec2 dv = b2Sub( b2Add( va, b2MulSV( s, vba ) ), vc );
-					{ b2Vec2 __v = b2Add( ( (b2Vec2){ sys->velX[c], sys->velY[c] } ), dv ); sys->velX[c] = __v.x; sys->velY[c] = __v.y; }
-				}
+				continue;
 			}
+
+			b2Vec2 pc = ( (b2Vec2){ sys->posX[c], sys->posY[c] } );
+			b2Vec2 vc = ( (b2Vec2){ sys->velX[c], sys->velY[c] } );
+			b2Vec2 pca = b2Sub( pc, pa );
+			b2Vec2 vca = b2Sub( vc, va );
+			float e2 = b2Cross( vba, vca );
+			float e1 = b2Cross( pba, vca ) - b2Cross( pca, vba );
+			float e0 = b2Cross( pba, pca );
+			float s;
+			if ( !BarrierCrossing( e0, e1, e2, tmax, pba, vba, pca, vca, &s ) )
+			{
+				continue;
+			}
+			b2Vec2 dv = b2Sub( b2Add( va, b2MulSV( s, vba ) ), vc );
+			{ b2Vec2 __v = b2Add( ( (b2Vec2){ sys->velX[c], sys->velY[c] } ), dv ); sys->velX[c] = __v.x; sys->velY[c] = __v.y; }
 		}
 	}
 }
@@ -4063,7 +3738,7 @@ void lfParticleSystem_SplitParticleGroup( lfParticleSystem* sys, lfParticleGroup
 		return;
 	}
 
-	BuildGrid( sys );
+	SortCells( sys );
 	FindParticleContacts( sys );
 
 	int* parent = (int*)malloc( (size_t)n * sizeof( int ) );
@@ -4634,45 +4309,21 @@ int lfParticleSystem_QueryAABB( lfParticleSystem* sys, b2AABB aabb, int* outIndi
 	{
 		return 0;
 	}
-	BuildGrid( sys );
-	if ( sys->cellHead == NULL || sys->hashSize < 1 )
-	{
-		return 0;
-	}
+	SortCells( sys );
 
 	float r = sys->def.radius;
-	float invD = sys->invDiameter;
-	int ix0 = (int)floorf( ( aabb.lowerBound.x - r ) * invD );
-	int iy0 = (int)floorf( ( aabb.lowerBound.y - r ) * invD );
-	int ix1 = (int)floorf( ( aabb.upperBound.x + r ) * invD );
-	int iy1 = (int)floorf( ( aabb.upperBound.y + r ) * invD );
-
 	int hits = 0;
-	for ( int iy = iy0; iy <= iy1; iy++ )
+	lfCellWalk walk = lfCells_Walk( &sys->cells, aabb.lowerBound.x - r, aabb.lowerBound.y - r, aabb.upperBound.x + r,
+									aabb.upperBound.y + r );
+	for ( int i; hits < maxOut && ( i = lfCells_Next( &sys->cells, &walk ) ) >= 0; )
 	{
-		for ( int ix = ix0; ix <= ix1; ix++ )
+		b2Vec2 p = ( (b2Vec2){ sys->posX[i], sys->posY[i] } );
+		if ( p.x + r < aabb.lowerBound.x || p.x - r > aabb.upperBound.x || p.y + r < aabb.lowerBound.y ||
+			 p.y - r > aabb.upperBound.y )
 		{
-			uint32_t cell = HashCell( ix, iy, sys->hashSize );
-			for ( uint16_t j = sys->cellHead[cell]; j != LF_EMPTY_PARTICLE; j = sys->next[j] )
-			{
-				// Hash collisions: only accept particles whose cached cell matches.
-				if ( sys->cellX[j] != ix || sys->cellY[j] != iy )
-				{
-					continue;
-				}
-				b2Vec2 p = ( (b2Vec2){ sys->posX[j], sys->posY[j] } );
-				if ( p.x + r < aabb.lowerBound.x || p.x - r > aabb.upperBound.x || p.y + r < aabb.lowerBound.y ||
-					 p.y - r > aabb.upperBound.y )
-				{
-					continue;
-				}
-				outIndices[hits++] = (int)j;
-				if ( hits >= maxOut )
-				{
-					return hits;
-				}
-			}
+			continue;
 		}
+		outIndices[hits++] = i;
 	}
 	return hits;
 }
@@ -4690,71 +4341,48 @@ int lfParticleSystem_RayCast( lfParticleSystem* sys, b2Vec2 point1, b2Vec2 point
 		return 0;
 	}
 
-	BuildGrid( sys );
-	if ( sys->cellHead == NULL || sys->hashSize < 1 )
-	{
-		return 0;
-	}
+	SortCells( sys );
 
 	float r = sys->def.radius;
-	float invD = sys->invDiameter;
 	float squaredDiameter = sys->diameter * sys->diameter;
 	float minX = point1.x < point2.x ? point1.x : point2.x;
 	float maxX = point1.x > point2.x ? point1.x : point2.x;
 	float minY = point1.y < point2.y ? point1.y : point2.y;
 	float maxY = point1.y > point2.y ? point1.y : point2.y;
-	int ix0 = (int)floorf( ( minX - r ) * invD );
-	int iy0 = (int)floorf( ( minY - r ) * invD );
-	int ix1 = (int)floorf( ( maxX + r ) * invD );
-	int iy1 = (int)floorf( ( maxY + r ) * invD );
 
 	float fraction = 1.0f;
 	int hits = 0;
-	for ( int iy = iy0; iy <= iy1; iy++ )
+	lfCellWalk walk = lfCells_Walk( &sys->cells, minX - r, minY - r, maxX + r, maxY + r );
+	for ( int i; hits < maxOut && ( i = lfCells_Next( &sys->cells, &walk ) ) >= 0; )
 	{
-		for ( int ix = ix0; ix <= ix1; ix++ )
+		b2Vec2 p = b2Sub( point1, ( (b2Vec2){ sys->posX[i], sys->posY[i] } ) );
+		float p2 = b2LengthSquared( p );
+		if ( p2 <= squaredDiameter )
 		{
-			uint32_t cell = HashCell( ix, iy, sys->hashSize );
-			for ( uint16_t j = sys->cellHead[cell]; j != LF_EMPTY_PARTICLE; j = sys->next[j] )
+			continue; // particle contains ray origin — Google ignores
+		}
+		float pv = b2Dot( p, v );
+		float determinant = pv * pv - v2 * ( p2 - squaredDiameter );
+		if ( determinant < 0.0f )
+		{
+			continue;
+		}
+		float sqrtDet = sqrtf( determinant );
+		float t = ( -pv - sqrtDet ) / v2;
+		if ( t > fraction )
+		{
+			continue;
+		}
+		if ( t < 0.0f )
+		{
+			t = ( -pv + sqrtDet ) / v2;
+			if ( t < 0.0f || t > fraction )
 			{
-				if ( sys->cellX[j] != ix || sys->cellY[j] != iy )
-				{
-					continue;
-				}
-				b2Vec2 p = b2Sub( point1, ( (b2Vec2){ sys->posX[j], sys->posY[j] } ) );
-				float p2 = b2LengthSquared( p );
-				if ( p2 <= squaredDiameter )
-				{
-					continue; // particle contains ray origin — Google ignores
-				}
-				float pv = b2Dot( p, v );
-				float determinant = pv * pv - v2 * ( p2 - squaredDiameter );
-				if ( determinant < 0.0f )
-				{
-					continue;
-				}
-				float sqrtDet = sqrtf( determinant );
-				float t = ( -pv - sqrtDet ) / v2;
-				if ( t > fraction )
-				{
-					continue;
-				}
-				if ( t < 0.0f )
-				{
-					t = ( -pv + sqrtDet ) / v2;
-					if ( t < 0.0f || t > fraction )
-					{
-						continue;
-					}
-				}
-				outIndices[hits++] = (int)j;
-				fraction = t;
-				if ( hits >= maxOut )
-				{
-					return hits;
-				}
+				continue;
 			}
 		}
+		outIndices[hits++] = i;
+		fraction = t;
 	}
 	return hits;
 }
@@ -4813,7 +4441,7 @@ void lfParticleSystem_Step( lfParticleSystem* sys, float dt, int subStepCount )
 		LfPassBegin( sys, &t0 );
 			if ( !LfSkipPass( sys, LF_PASS_GRID ) )
 			{
-				BuildGrid( sys );
+				SortCells( sys );
 			}
 			LfAccPass( sys, LF_PASS_GRID, t0 );
 		}

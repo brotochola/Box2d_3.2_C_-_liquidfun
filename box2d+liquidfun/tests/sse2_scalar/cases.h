@@ -22,7 +22,6 @@
 #define LF_SSE2_CASES( X ) \
 	X( loadu_storeu, ANY, BITS, STORE( A ) ) \
 	X( set1_ps, ANY, FLOAT, STORE( _mm_set1_ps( a[1] ) ) ) \
-	X( set_ss, ANY, FLOAT, STORE( _mm_set_ss( a[2] ) ) ) \
 	X( cvtss_f32, ANY, FLOAT, out[0] = _mm_cvtss_f32( A ); out[1] = out[2] = out[3] = 0.0f ) \
 	X( add_ps, ANY, FLOAT, STORE( _mm_add_ps( A, B ) ) ) \
 	X( mul_ps, ANY, FLOAT, STORE( _mm_mul_ps( A, B ) ) ) \
@@ -32,7 +31,6 @@
 	X( max_ps, ANY, FLOAT, STORE( _mm_max_ps( A, B ) ) ) \
 	X( min_ss, ANY, FLOAT, STORE( _mm_min_ss( A, B ) ) ) \
 	X( max_ss, ANY, FLOAT, STORE( _mm_max_ss( A, B ) ) ) \
-	X( rsqrt_ss, POS, FLOAT, STORE( _mm_rsqrt_ss( A ) ) ) \
 	X( cmpgt_ps, ANY, BITS, STORE( _mm_cmpgt_ps( A, B ) ) ) \
 	X( and_ps, ANY, BITS, STORE( _mm_and_ps( A, B ) ) ) \
 	X( or_ps, ANY, BITS, STORE( _mm_or_ps( A, B ) ) ) \
