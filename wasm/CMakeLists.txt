@@ -125,6 +125,13 @@ if(BOX2D_WEED_INTEGRATION)
 	target_compile_definitions(box2d PRIVATE B2_COARSE_PROFILE=1)
 endif()
 target_compile_options(box2d_wasm PRIVATE -pthread ${BOX2D_WASM_SIMD_FLAGS} -ffast-math -fno-trapping-math)
+# These two count on the order of their arithmetic and on NaN being NaN (their first lines say why). A source's options come
+# after its target's. A pragma cannot do it: clang ignores float_control for wasm.
+set_source_files_properties(
+	${CMAKE_CURRENT_SOURCE_DIR}/../box2d+liquidfun/src/lf_cells.c
+	${CMAKE_CURRENT_SOURCE_DIR}/../box2d+liquidfun/src/lf_contact_search.c
+	PROPERTIES COMPILE_OPTIONS "-fno-fast-math;-fno-math-errno;-fno-trapping-math"
+)
 # Box2D's own CMake already gives the box2d library BOX2D_DISABLE_SIMD; this hands the same switch
 # to the wrapper and liquidfun-c.
 target_compile_definitions(box2d_wasm PRIVATE ${BOX2D_WASM_SIMD_DEFINITIONS})

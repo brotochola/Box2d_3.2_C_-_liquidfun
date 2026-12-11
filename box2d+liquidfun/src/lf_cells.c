@@ -1,8 +1,8 @@
 // liquidfun-c - src/lf_cells.c
 // SPDX-License-Identifier: Zlib
 
-// A position can be NaN: -ffast-math would drop the order of the comparisons that keep it inside the table.
-#pragma float_control( precise, on )
+// A position can be NaN: -ffast-math would drop the order of the comparisons that keep it inside the table, so
+// wasm/CMakeLists.txt builds this file without it.
 
 #include "lf_cells.h"
 

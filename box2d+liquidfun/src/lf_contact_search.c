@@ -1,9 +1,9 @@
 // liquidfun-c - src/lf_contact_search.c
 // SPDX-License-Identifier: Zlib
 
-// Every later pass works from these contacts' bits, and -ffast-math lets a compiler order the arithmetic as it likes. In
-// this file the order is the one written, so the lanes, the plain loop and the next compiler give the same bits.
-#pragma float_control( precise, on )
+// Every later pass works from these contacts' bits, and -ffast-math lets a compiler order the arithmetic as it likes. This
+// file is built without it (wasm/CMakeLists.txt): the order is the one written, so the lanes, the plain loop and the next
+// compiler give the same bits.
 
 #include "lf_contact_search.h"
 
