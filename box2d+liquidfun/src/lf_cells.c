@@ -56,7 +56,8 @@ bool lfCells_Reserve( lfCells* cells, int capacity )
 	const size_t places = (size_t)capacity + LF_LANES;
 	const size_t starts = (size_t)MostBuckets( capacity ) + END_BUCKETS;
 	float* block = (float*)malloc( places * ( 2 * sizeof( float ) + sizeof( uint16_t ) ) +
-								   (size_t)capacity * sizeof( uint32_t ) + starts * sizeof( uint16_t ) );
+								   (size_t)capacity * ( 2 * sizeof( float ) + sizeof( uint32_t ) ) +
+								   starts * sizeof( uint16_t ) );
 	if ( block == NULL )
 	{
 		return false;
@@ -64,7 +65,10 @@ bool lfCells_Reserve( lfCells* cells, int capacity )
 	free( cells->x );
 	cells->x = block;
 	cells->y = block + places;
-	cells->bucketOf = (uint32_t*)( cells->y + places );
+	cells->seenX = cells->y + places;
+	cells->seenY = cells->seenX + capacity;
+	cells->hasSeen = false;
+	cells->bucketOf = (uint32_t*)( cells->seenY + capacity );
 	cells->start = (uint16_t*)( cells->bucketOf + capacity );
 	cells->id = cells->start + starts;
 	cells->count = 0;
@@ -182,6 +186,7 @@ static void StartAtGap( lfCells* cells, int first, int last )
 void lfCells_Sort( lfCells* cells, const float* x, const float* y, int first, int count, float invSize )
 {
 	const int last = first + count;
+	cells->hasSeen = false;
 	cells->count = count;
 	cells->invSize = invSize;
 	FindBox( cells, x + first, y + first, count );
@@ -228,6 +233,42 @@ void lfCells_Sort( lfCells* cells, const float* x, const float* y, int first, in
 		cells->y[at] = y[i];
 		cells->id[at] = (uint16_t)i;
 	}
+}
+
+// Whether two arrays have the same bits: a NaN is itself, and 0 is not -0.
+static bool SameBits( const float* a, const float* b, int count )
+{
+	for ( int from = 0; from < count; from += 1024 )
+	{
+		const int to = MinInt( from + 1024, count );
+		uint32_t differ = 0;
+		for ( int i = from; i < to; ++i )
+		{
+			uint32_t p, q;
+			memcpy( &p, a + i, sizeof( p ) );
+			memcpy( &q, b + i, sizeof( q ) );
+			differ |= p ^ q;
+		}
+		if ( differ != 0 )
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
+void lfCells_SortIfMoved( lfCells* cells, const float* x, const float* y, int count, float invSize )
+{
+	if ( cells->hasSeen && cells->count == count && cells->invSize == invSize && SameBits( x, cells->seenX, count ) &&
+		 SameBits( y, cells->seenY, count ) )
+	{
+		return;
+	}
+	// Copied before they are sorted: another thread may write one meanwhile, and the next call then sorts again.
+	memcpy( cells->seenX, x, (size_t)count * sizeof( float ) );
+	memcpy( cells->seenY, y, (size_t)count * sizeof( float ) );
+	lfCells_Sort( cells, cells->seenX, cells->seenY, 0, count, invSize );
+	cells->hasSeen = true;
 }
 
 lfCellWalk lfCells_Walk( const lfCells* cells, float lowX, float lowY, float highX, float highY )

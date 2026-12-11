@@ -4309,7 +4309,7 @@ int lfParticleSystem_QueryAABB( lfParticleSystem* sys, b2AABB aabb, int* outIndi
 	{
 		return 0;
 	}
-	SortCells( sys );
+	lfCells_SortIfMoved( &sys->cells, sys->posX, sys->posY, sys->count, sys->invDiameter );
 
 	float r = sys->def.radius;
 	int hits = 0;
@@ -4341,7 +4341,7 @@ int lfParticleSystem_RayCast( lfParticleSystem* sys, b2Vec2 point1, b2Vec2 point
 		return 0;
 	}
 
-	SortCells( sys );
+	lfCells_SortIfMoved( &sys->cells, sys->posX, sys->posY, sys->count, sys->invDiameter );
 
 	float r = sys->def.radius;
 	float squaredDiameter = sys->diameter * sys->diameter;

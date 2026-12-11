@@ -30,6 +30,11 @@ typedef struct lfCells
 	uint32_t* bucketOf; // by particle
 	uint16_t* start;	// by bucket: its first place in x, y and id
 	uint16_t* id;
+
+	// The positions of the last lfCells_SortIfMoved, by particle, while `hasSeen`: no other sort came after it.
+	float* seenX;
+	float* seenY;
+	bool hasSeen;
 } lfCells;
 
 // Room for `capacity` particles, or false with what there was left as it is. The cells are empty until the next sort.
@@ -38,6 +43,10 @@ void lfCells_Free( lfCells* cells );
 
 // Sorts the particles [first, first + count). Nothing is allocated.
 void lfCells_Sort( lfCells* cells, const float* x, const float* y, int first, int count, float invSize );
+
+// Sorts the particles [0, count) unless the last call here had the same ones in the same places, to the bit. For readers that
+// come many at a time between steps: whoever moves a particle, a game through the shared arrays too, has nothing to tell.
+void lfCells_SortIfMoved( lfCells* cells, const float* x, const float* y, int count, float invSize );
 
 // The particles in the cells a box touches, row by row and cell by cell:
 // for ( lfCellWalk walk = lfCells_Walk( ... ); ( i = lfCells_Next( cells, &walk ) ) >= 0; )
