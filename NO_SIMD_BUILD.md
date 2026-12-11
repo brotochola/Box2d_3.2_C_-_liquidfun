@@ -33,6 +33,7 @@ Every change to the C code or to the build must keep both builds working. In pra
    | liquidfun-c (`box2d+liquidfun/src/lf_particle_system.c`) | SSE2 intrinsics from `<emmintrin.h>` | the same calls, from `lf_sse2_scalar.h` (plain C) | Write each intrinsic once. A new intrinsic needs a plain C version in `lf_sse2_scalar.h` that follows Emscripten's own emulation (`emsdk/upstream/emscripten/system/include/compat/*mmintrin.h`). It also needs a case in `box2d+liquidfun/tests/sse2_scalar/cases.h`. The no-SIMD build fails without both. |
    | liquidfun-c's cells and contact search (`lf_cells.c`, `lf_contact_search.c`) | `<wasm_simd128.h>`, under `LF_WASM_LANES` | plain C over the same sorted cells; native builds take it too | The arithmetic of a contact is written in one order in both, and the files turn `-ffast-math` off, so the bits are the same. |
    | The wrapper (`box2d/src/wasm_wrapper.c`) | the `LF_WASM_SSE2` blocks | the plain loop after each block | Every `LF_WASM_SSE2` block needs a plain loop that does the same work. |
+   | The pose copies (`box2d/src/pose_publish.c`) | `<wasm_simd128.h>` | the plain loop in the `#else` | A copy in fours needs the loop of one at a time that writes the same values. |
 
    Do not use `<wasm_simd128.h>` or `v128_t` directly: that code has no scalar version. If you ever
    need it, put it under `#if !defined( BOX2D_DISABLE_SIMD )` and write the scalar version in the `#else`.
