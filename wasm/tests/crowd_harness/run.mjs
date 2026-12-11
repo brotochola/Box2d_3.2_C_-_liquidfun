@@ -73,10 +73,12 @@ function link(build, index) {
   // Weed mode: the glue of the build's checkout (crowd.c includes wasm_wrapper.c) and LiquidFun beside it, built as the
   // release library is (NDEBUG: no asserts, whose handler the library leaves out).
   const checkout = path.join(build, '..');
+  const posePublish = path.join(checkout, 'box2d', 'src', 'pose_publish.c'); // none in a checkout from before W15
   const weed = opt.weed
     ? [
         '-DCROWD_WEED', '-DNDEBUG', '-I', path.join(checkout, 'box2d', 'src'), '-I', path.join(checkout, 'box2d+liquidfun', 'include'),
         path.join(checkout, 'box2d+liquidfun', 'src', 'lf_particle_system.c'),
+        ...(fs.existsSync(posePublish) ? [posePublish] : []),
       ]
     : [];
   // The library's own flags (wasm/CMakeLists.txt): its objects are LTO bitcode, so the link is -flto=full too.
